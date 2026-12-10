@@ -1837,7 +1837,7 @@ fn lease_deadline_accepts_thirty_minutes_but_respects_shorter_server_deadlines()
         let expiry = (OffsetDateTime::now_utc() + time::Duration::seconds(seconds))
             .format(&Rfc3339)
             .unwrap();
-        let remaining = lease_deadline(&expiry).unwrap() - Instant::now();
+        let remaining = lease_deadline(&expiry, 0).unwrap() - Instant::now();
         assert!(remaining <= Duration::from_secs(expected));
         assert!(remaining >= Duration::from_secs(expected - 1));
     }
@@ -1849,7 +1849,52 @@ fn lease_deadline_rejects_expiry_within_the_safety_margin() {
         let expiry = (OffsetDateTime::now_utc() + time::Duration::seconds(seconds))
             .format(&Rfc3339)
             .unwrap();
-        assert_eq!(lease_deadline(&expiry), Err(Error::Terminal));
+        assert_eq!(lease_deadline(&expiry, 0), Err(Error::Terminal));
+    }
+}
+
+fn imf_fixdate(when: OffsetDateTime) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    // The parser ignores the day name; any valid three-letter name works.
+    format!(
+        "Thu, {:02} {} {:04} {:02}:{:02}:{:02} GMT",
+        when.day(),
+        MONTHS[when.month() as usize - 1],
+        when.year(),
+        when.hour(),
+        when.minute(),
+        when.second(),
+    )
+}
+
+#[test]
+fn lease_deadline_accounts_for_server_clock_skew() {
+    let expiry = (OffsetDateTime::now_utc() + time::Duration::seconds(120))
+        .format(&Rfc3339)
+        .unwrap();
+    // A server 60 s ahead of the scanner leaves only ~55 s of usable lease.
+    let remaining = lease_deadline(&expiry, 60).unwrap() - Instant::now();
+    assert!(remaining <= Duration::from_secs(60));
+    assert!(remaining >= Duration::from_secs(54));
+    // Skew beyond the safety margin fails closed.
+    assert_eq!(lease_deadline(&expiry, 116), Err(Error::Terminal));
+}
+
+#[test]
+fn http_date_offset_parses_fixdate_and_rejects_garbage() {
+    let header = imf_fixdate(OffsetDateTime::now_utc() + time::Duration::seconds(300));
+    let offset = http_date_offset(&header).unwrap();
+    assert!((295..=305).contains(&offset), "unexpected offset {offset}");
+    for invalid in [
+        "",
+        "not a date",
+        "Wed, 10 Dec 2025 12:00:00 EST",
+        "Wed, 32 Dec 2025 12:00:00 GMT",
+        "Wed, 10 Dec 2025 25:00:00 GMT",
+    ] {
+        assert_eq!(http_date_offset(invalid), None, "{invalid}");
     }
 }
 
@@ -1892,6 +1937,39 @@ async fn failed_queued_import_retries_by_id_once_without_reuploading() {
     imports(&api, store.get(), &mut state).await.unwrap();
     assert!(state.pending_imports.is_empty());
     assert!(task.await.unwrap()[1].starts_with("POST /api/asset-imports/import1/retry "));
+}
+
+#[tokio::test]
+async fn queued_import_retry_survives_a_transient_retry_post_failure() {
+    let (api, task) = server(vec![
+        (200, json!({"id":"import1","status":"failed"})),
+        (503, json!({"error":"busy"})),
+        (200, json!({"id":"import1","status":"failed"})),
+        (200, json!({"doc":{"id":"import1","status":"pending"}})),
+    ])
+    .await;
+    let store = PrivateStore::new();
+    let mut state = State {
+        pending_imports: vec![PendingImport {
+            id: "import1".into(),
+            status: "pending".into(),
+            retries: 0,
+        }],
+        ..State::default()
+    };
+    assert!(matches!(
+        imports(&api, store.get(), &mut state).await,
+        Err(Error::Retry)
+    ));
+    // An unconfirmed retry restores the budget so the next poll requests it
+    // again instead of silently losing it.
+    assert_eq!(store.get().load().unwrap().pending_imports[0].retries, 0);
+    imports(&api, store.get(), &mut state).await.unwrap();
+    assert_eq!(state.pending_imports[0].status, "pending");
+    assert_eq!(state.pending_imports[0].retries, 1);
+    let requests = task.await.unwrap();
+    assert!(requests[1].starts_with("POST /api/asset-imports/import1/retry "));
+    assert!(requests[3].starts_with("POST /api/asset-imports/import1/retry "));
 }
 
 #[tokio::test]

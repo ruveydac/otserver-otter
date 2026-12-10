@@ -906,6 +906,21 @@ pub(super) fn recover_windows_update(directory: &Path, id: &str) -> Result<(), S
         otserver_otter::update::verify_binary(&executable, otserver_otter::update::BUILD_TARGET)
             .is_ok_and(|binary| binary.version() == pending.previous_version)
             && digest_file(&executable).is_ok_and(|digest| digest == pending.previous_digest);
+    if current_is_previous && !backup.exists() {
+        // The executable was never replaced, so the update was only queued and a
+        // fatal exit cannot be an installation failure. Clear the record without
+        // reporting a false failure or respawning into the same error.
+        state.pending = None;
+        if !state.cleanup_helpers.contains(&id.to_owned()) {
+            state.cleanup_helpers.push(id.to_owned());
+        }
+        store
+            .save_update_state(&state)
+            .map_err(|error| error.to_string())?;
+        drop(store);
+        let _ = cleanup_update_artifacts(directory, id);
+        return Ok(());
+    }
     let rolled_back = if current_is_previous {
         false
     } else {

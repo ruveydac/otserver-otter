@@ -472,6 +472,8 @@ struct Api {
     credential: String,
     queued_imports: bool,
     log: log::Log,
+    // Server clock minus local clock in seconds, estimated from HTTP Date headers.
+    clock_skew_seconds: std::sync::atomic::AtomicI64,
 }
 
 fn base_url(input: &str) -> Result<Url, Error> {
@@ -527,14 +529,53 @@ fn validate_credential(credential: &Credential) -> Result<(), Error> {
     Ok(())
 }
 
-fn lease_deadline(input: &str) -> Result<Instant, Error> {
-    let remaining = expires_at(input)? - OffsetDateTime::now_utc();
+fn lease_deadline(input: &str, skew_seconds: i64) -> Result<Instant, Error> {
+    // A scanner clock running behind the server must not extend the lease past the
+    // server-side deadline; estimate the offset from HTTP Date response headers.
+    let now = OffsetDateTime::now_utc() + time::Duration::seconds(skew_seconds);
+    let remaining = expires_at(input)? - now;
     // Fail closed before the server deadline; never trust a lease longer than v1's 30 minutes.
     let seconds = remaining.as_seconds_f64().min(30.0 * 60.0) - 5.0;
     if seconds <= 0.0 {
         return Err(Error::Terminal);
     }
     Ok(Instant::now() + Duration::from_secs_f64(seconds))
+}
+
+/// Estimate server-minus-local clock offset in seconds from an RFC 7231
+/// IMF-fixdate `Date` header value. Returns `None` for anything unexpected.
+fn http_date_offset(header: &str) -> Option<i64> {
+    let rest = header.split_once(", ").map_or(header, |(_, rest)| rest);
+    let mut parts = rest.split(' ');
+    let day: u8 = parts.next()?.parse().ok()?;
+    let month = match parts.next()? {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i32 = parts.next()?.parse().ok()?;
+    let mut clock = parts.next()?.split(':');
+    let hour: u8 = clock.next()?.parse().ok()?;
+    let minute: u8 = clock.next()?.parse().ok()?;
+    let second: u8 = clock.next()?.parse().ok()?;
+    if parts.next()? != "GMT" || clock.next().is_some() || parts.next().is_some() {
+        return None;
+    }
+    let date =
+        time::Date::from_calendar_date(year, time::Month::try_from(month).ok()?, day).ok()?;
+    let server =
+        time::OffsetDateTime::new_utc(date, time::Time::from_hms(hour, minute, second).ok()?);
+    Some((server - OffsetDateTime::now_utc()).whole_seconds())
 }
 
 impl Api {
@@ -555,6 +596,7 @@ impl Api {
             credential: String::new(),
             queued_imports: false,
             log: log::Log::default(),
+            clock_skew_seconds: std::sync::atomic::AtomicI64::new(0),
             client,
         })
     }
@@ -629,6 +671,13 @@ impl Api {
             Error::Retry
         })?;
         let status = response.status();
+        if let Some(header) = response.headers().get(reqwest::header::DATE)
+            && let Ok(value) = header.to_str()
+            && let Some(offset) = http_date_offset(value)
+        {
+            self.clock_skew_seconds
+                .store(offset, std::sync::atomic::Ordering::Relaxed);
+        }
         if status.is_success() {
             return Ok(response);
         }
@@ -786,7 +835,11 @@ impl Api {
         if response.cancel_requested {
             return Err(Error::Local("cancelled"));
         }
-        lease_deadline(response.lease_expires_at.as_deref().ok_or(Error::Invalid)?)
+        lease_deadline(
+            response.lease_expires_at.as_deref().ok_or(Error::Invalid)?,
+            self.clock_skew_seconds
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
     }
 
     async fn upload(
@@ -1183,6 +1236,9 @@ async fn leased<T>(
         }
         tokio::select! {
             biased;
+            // Prefer a completed result: the server enforces its own lease on
+            // acceptance, so a ready upload must never be discarded as Terminal.
+            result = &mut future => return result,
             () = tokio::time::sleep_until(deadline) => return Err(Error::Terminal),
             _ = tick.tick() => {
                 match tokio::time::timeout_at(deadline, api.heartbeat(id, progress)).await {
@@ -1192,7 +1248,6 @@ async fn leased<T>(
                     Err(_) => return Err(Error::Terminal),
                 }
             }
-            result = &mut future => return if Instant::now() < deadline { result } else { Err(Error::Terminal) },
         }
     }
 }
@@ -1232,7 +1287,11 @@ async fn execute(
     state: &mut State,
     assignment: Assignment,
 ) -> Result<(), Error> {
-    let deadline = lease_deadline(&assignment.lease_expires_at)?;
+    let deadline = lease_deadline(
+        &assignment.lease_expires_at,
+        api.clock_skew_seconds
+            .load(std::sync::atomic::Ordering::Relaxed),
+    )?;
     let id = &assignment.id;
     if !valid_id(id) {
         return Err(Error::Invalid);
@@ -1288,11 +1347,45 @@ async fn execute(
         };
         state.assignment.as_mut().ok_or(Error::Invalid)?.phase = Phase::Scanning;
         save(store, state)?;
-        let start: Value = api
+        let start: Value = match api
             .post(&format!("api/otter/v1/runs/{id}/start"), json!({}))
-            .await?;
+            .await
+        {
+            Ok(start) => start,
+            Err(Error::Retry) => {
+                // No probe was sent, so reverting to Assigned lets the next poll
+                // retry the start instead of mislabeling the run as interrupted.
+                state.assignment.as_mut().ok_or(Error::Invalid)?.phase = Phase::Assigned;
+                save(store, state)?;
+                return Err(Error::Retry);
+            }
+            // The server says the run is gone or we may not act; finishing would
+            // hit the same rejection, so propagate for the poll loop to handle.
+            Err(error @ (Error::Terminal | Error::Auth | Error::Forbidden)) => {
+                return Err(error);
+            }
+            Err(error) => {
+                return finish(
+                    api,
+                    store,
+                    state,
+                    "failed",
+                    Some(&format!(
+                        "The controller could not start the managed run: {error}"
+                    )),
+                )
+                .await;
+            }
+        };
         if start["status"] != "running" {
-            return Err(Error::Terminal);
+            return finish(
+                api,
+                store,
+                state,
+                "failed",
+                Some("The controller did not report the managed run as running after it was started."),
+            )
+            .await;
         }
         let cancelled = Arc::new(AtomicBool::new(false));
         let logger = log::ScanLog {
@@ -1423,7 +1516,7 @@ async fn imports(api: &Api, store: &store::Store, state: &mut State) -> Result<(
             // One bounded queued retry using the known ID; never re-upload a terminal run.
             state.pending_imports[index].retries = 1;
             save(store, state)?;
-            let response: crate::CreateImportResponse = api
+            let retried: crate::CreateImportResponse = match api
                 .post(
                     &format!(
                         "api/asset-imports/{}/retry",
@@ -1431,8 +1524,19 @@ async fn imports(api: &Api, store: &store::Store, state: &mut State) -> Result<(
                     ),
                     json!({}),
                 )
-                .await?;
-            document = response.doc;
+                .await
+            {
+                Ok(retried) => retried,
+                Err(Error::Retry) => {
+                    // The retry was not confirmed delivered; restore the budget so the
+                    // next poll requests it again instead of silently losing the retry.
+                    state.pending_imports[index].retries = 0;
+                    save(store, state)?;
+                    return Err(Error::Retry);
+                }
+                Err(error) => return Err(error),
+            };
+            document = retried.doc;
         }
         if !matches!(
             document.status.as_str(),
@@ -1776,7 +1880,17 @@ pub(super) fn is_update_helper_executable() -> bool {
 }
 
 async fn run_inner(args: ControllerArgs) -> Result<(), Error> {
-    let (store, state, api) = initialize(&args, None).await?;
+    let store = store::Store::open(args.state_dir.clone())?;
+    // Confirm a pending update before any initialize work: an unrelated startup
+    // error must not let the helper time out and roll back a healthy new binary.
+    confirm_local_update(&store)?;
+    let (state, api) = initialize_in_store(&args, None, &store)
+        .await
+        .inspect_err(|error| {
+            store
+                .log
+                .error(&format!("Controller initialization failed: {error}"))
+        })?;
     let log = store.log.clone();
     run_initialized(args, store, state, api)
         .await
@@ -1921,9 +2035,6 @@ async fn initialize_in_store(
         if !valid_id(&enrollment.scanner.id) || !valid_id(&enrollment.scanner.site) {
             return Err(Error::Invalid);
         }
-        if taking_over {
-            store.clear_update_state()?;
-        }
         state.server_url = api.base.to_string();
         state.scanner = Some(enrollment.scanner);
         state.assignment = None;
@@ -1934,6 +2045,11 @@ async fn initialize_in_store(
             &enrollment.credential,
             settings.file_credentials,
         )?;
+        if taking_over {
+            // Replace the update record only once the new credential is durable;
+            // a persist failure must not destroy the pending update's rollback state.
+            store.clear_update_state()?;
+        }
         api.credential = enrollment.credential.credential;
         eprintln!("Scanner enrolled.");
     } else {
@@ -2051,7 +2167,17 @@ async fn poll_once(
                 if !valid_id(&run_id) {
                     return Err(Error::Invalid);
                 }
-                if state.assignment.as_ref().is_none_or(|r| r.id != run_id) {
+                if let Some(existing) = state.assignment.as_ref() {
+                    if existing.id != run_id {
+                        // A cancel for a different run must not overwrite the local
+                        // record and strand its export; keep the assignment and note it.
+                        store.log.warn(&format!(
+                            "Ignoring a cancellation for run {run_id} while run {} is active locally.",
+                            existing.id
+                        ));
+                        return Ok(poll_seconds);
+                    }
+                } else {
                     state.assignment = Some(RunState {
                         id: run_id,
                         phase: Phase::Finishing,
@@ -2095,7 +2221,9 @@ async fn poll_once(
     .await;
     match result {
         Ok(seconds) => Ok(Duration::from_secs(seconds)),
-        Err(error @ (Error::Retry | Error::InterfacesUnavailable)) => {
+        Err(error @ (Error::Retry | Error::InterfacesUnavailable | Error::Invalid)) => {
+            // A malformed response (e.g., a proxy answering 200 with HTML) must
+            // not kill the controller; log and keep polling with backoff.
             eprintln!("{error}");
             store.log.warn(&error.to_string());
             Ok(Duration::from_secs(300))

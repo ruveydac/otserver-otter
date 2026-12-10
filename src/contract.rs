@@ -242,8 +242,12 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 
 pub fn merge_devices(devices: Vec<Device>) -> Vec<Device> {
     let mut merged = BTreeMap::<String, Device>::new();
+    let mut retained = Vec::new();
     for mut device in devices {
         let Some(mac) = normalize_mac(&device.mac_address) else {
+            // Retain it so validate reports the malformed MAC instead of the
+            // export silently losing a discovered device.
+            retained.push(device);
             continue;
         };
         device.mac_address = mac.clone();
@@ -269,7 +273,7 @@ pub fn merge_devices(devices: Vec<Device>) -> Vec<Device> {
         device.ip_addresses.sort();
         device.ip_addresses.dedup();
     }
-    merged.into_values().collect()
+    merged.into_values().chain(retained).collect()
 }
 
 pub fn unique_ip_identities(devices: &[Device]) -> BTreeMap<String, String> {
@@ -360,6 +364,41 @@ fn reject_secrets(value: &Value, path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Defense in depth beyond key-name matching: a configured credential value
+/// must not appear anywhere in the export. Only values of at least 8 bytes are
+/// checked, so harmless words such as the default community "public" cannot
+/// fail an export.
+pub fn reject_credential_values(scan: &ScanExport, secrets: &[String]) -> Result<(), String> {
+    let value = serde_json::to_value(scan).map_err(|error| error.to_string())?;
+    reject_secret_values(&value, secrets, "")
+}
+
+fn reject_secret_values(value: &Value, secrets: &[String], path: &str) -> Result<(), String> {
+    match value {
+        Value::String(text) => {
+            if secrets.iter().any(|secret| {
+                secret.len() >= 8 && !secret.is_empty() && text.contains(secret.as_str())
+            }) {
+                return Err(format!(
+                    "Export contains a configured credential value at {path}."
+                ));
+            }
+        }
+        Value::Object(map) => {
+            for (key, value) in map {
+                reject_secret_values(value, secrets, &format!("{path}/{key}"))?;
+            }
+        }
+        Value::Array(values) => {
+            for (index, value) in values.iter().enumerate() {
+                reject_secret_values(value, secrets, &format!("{path}/{index}"))?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,6 +468,15 @@ mod tests {
         ]);
         assert_eq!(devices.len(), 1);
         assert_eq!(devices[0].ip_addresses.len(), 2);
+
+        // A malformed MAC is retained so validate reports it loudly instead of
+        // the export silently losing a discovered device.
+        let retained = merge_devices(vec![Device {
+            mac_address: "not-a-mac".into(),
+            ..Device::default()
+        }]);
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[0].mac_address, "not-a-mac");
     }
 
     #[test]
@@ -481,6 +529,25 @@ mod tests {
         assert!(reject_secrets(&json!({ "nested": [{ "password": "secret" }] }), "").is_err());
         assert!(reject_secrets(&json!([1, "safe"]), "").is_ok());
         assert_eq!(hex(&[0xaa, 0x01]), "AA01");
+    }
+
+    #[test]
+    fn rejects_configured_credential_values_under_benign_keys() {
+        let mut scan = export(vec![Device {
+            mac_address: "00:1A:2B:3C:4D:5E".into(),
+            ..Device::default()
+        }]);
+        scan.warnings.push("note: using s3cr3t-passphrase".into());
+        let secrets = vec!["s3cr3t-passphrase".to_string()];
+        let error = reject_credential_values(&scan, &secrets).unwrap_err();
+        assert!(error.contains("configured credential value"));
+        // The 8-byte floor keeps harmless words such as the default community
+        // from failing an export.
+        scan.warnings.clear();
+        scan.warnings.push("public interface".into());
+        assert!(reject_credential_values(&scan, &["public".to_string()]).is_ok());
+        scan.warnings.clear();
+        assert!(reject_credential_values(&scan, &[]).is_ok());
     }
 
     #[test]
@@ -581,8 +648,12 @@ mod tests {
                 ..Device::default()
             },
         ]);
-        assert_eq!(devices.len(), 1);
+        // The valid device normalizes and deduplicates; a malformed primary
+        // MAC is retained so validate reports it loudly instead of the export
+        // silently losing a discovered device.
+        assert_eq!(devices.len(), 2);
         assert_eq!(devices[0].mac_addresses, ["00:1A:2B:3C:4D:5E"]);
         assert_eq!(devices[0].ip_addresses, ["192.0.2.1"]);
+        assert_eq!(devices[1].mac_address, "invalid");
     }
 }
