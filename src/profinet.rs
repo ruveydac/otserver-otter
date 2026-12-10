@@ -1249,6 +1249,8 @@ mod windows_capture {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
+    use serde_json::Value;
+
     const CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
     struct CaptureFiles {

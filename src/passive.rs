@@ -200,16 +200,16 @@ impl Accumulator {
         }
         sender.protocols.insert(observation.protocol);
         if let Some(address) = observation.address {
-            if !sender.addresses.contains_key(&address) && sender.addresses.len() >= MAX_ADDRESSES {
-                if let Some(oldest) = sender
+            if !sender.addresses.contains_key(&address)
+                && sender.addresses.len() >= MAX_ADDRESSES
+                && let Some(oldest) = sender
                     .addresses
                     .iter()
                     .min_by_key(|(_, seen_at)| time_key(seen_at))
                     .map(|(address, _)| address.clone())
-                {
-                    sender.addresses.remove(&oldest);
-                    self.dropped = self.dropped.saturating_add(1);
-                }
+            {
+                sender.addresses.remove(&oldest);
+                self.dropped = self.dropped.saturating_add(1);
             }
             sender
                 .addresses
@@ -495,23 +495,16 @@ pub fn parse_frame_at(
             ("arp", claim, None)
         }
         0x88cc if policy.allows("lldp") => {
-            let Some(fact) = parse_lldp(frame, offset, observed_at) else {
-                return None;
-            };
+            let fact = parse_lldp(frame, offset, observed_at)?;
             ("lldp", None, Some(fact))
         }
         0x8892 if policy.allows("profinet-dcp") => {
-            let Some((address, fact)) =
-                parse_dcp(frame, offset, &mac, observed_at, policy, attached_ranges)
-            else {
-                return None;
-            };
+            let (address, fact) =
+                parse_dcp(frame, offset, &mac, observed_at, policy, attached_ranges)?;
             ("profinet-dcp", address, fact)
         }
         length if length <= 1500 && policy.allows("cdp") => {
-            let Some(fact) = parse_cdp(frame, offset, observed_at) else {
-                return None;
-            };
+            let fact = parse_cdp(frame, offset, observed_at)?;
             ("cdp", None, Some(fact))
         }
         _ => return None,
@@ -627,7 +620,7 @@ fn parse_lldp(frame: &[u8], offset: usize, observed_at: &str) -> Option<PortFact
             }
             3 if value.len() == 2 => ttl = Some(u16::from_be_bytes(value.try_into().ok()?)),
             3 => return None,
-            4 | 5 | 6 => {
+            4..=6 => {
                 let name = match kind {
                     4 => "portDescription",
                     5 => "systemName",
@@ -880,7 +873,9 @@ fn parse_dcp(
                         "dnsServers".into(),
                         json!(
                             payload[12..28]
-                                .chunks_exact(4)
+                                .as_chunks::<4>()
+                                .0
+                                .iter()
                                 .map(|octets| {
                                     Ipv4Addr::new(octets[0], octets[1], octets[2], octets[3])
                                         .to_string()
@@ -925,7 +920,9 @@ fn parse_dcp(
                     "deviceOptions".into(),
                     json!(
                         payload
-                            .chunks_exact(2)
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
                             .map(|pair| json!({"option":pair[0],"suboption":pair[1]}))
                             .collect::<Vec<_>>()
                     ),

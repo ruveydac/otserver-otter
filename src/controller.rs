@@ -1102,7 +1102,7 @@ impl PassiveSession {
                     .map_err(|_| "Passive policy lock was poisoned.")?
                     .clone();
                 let wait = Duration::from_millis(
-                    u64::try_from(remaining_ms.min(30_000).max(1)).unwrap_or(1),
+                    u64::try_from(remaining_ms.clamp(1, 30_000)).unwrap_or(1),
                 );
                 let result = otserver_otter::lldp::capture_passive(
                     &interface,
@@ -1125,16 +1125,13 @@ impl PassiveSession {
                             &worker_local_mac,
                             &attached_ranges,
                             &observed_at,
-                        ) {
-                            if let Ok(mut accumulator) = accumulator.lock() {
-                                accumulator.observe(observation);
-                            }
+                        ) && let Ok(mut accumulator) = accumulator.lock()
+                        {
+                            accumulator.observe(observation);
                         }
                     },
                 );
-                if let Err(error) = result {
-                    return Err(error);
-                }
+                result?;
             }
             Ok(())
         });
@@ -1233,13 +1230,12 @@ impl PassiveSession {
             };
             return Ok(());
         }
-        if same_generation {
-            if let Err(error) = self.stop_capture(&store.log).await
-                && !listener_changed
-            {
-                self.status = "captureUnavailable";
-                return Err(error);
-            }
+        if same_generation
+            && let Err(error) = self.stop_capture(&store.log).await
+            && !listener_changed
+        {
+            self.status = "captureUnavailable";
+            return Err(error);
         }
         let generation = policy.generation.clone();
         self.capture = Some(
@@ -1252,10 +1248,7 @@ impl PassiveSession {
                 Arc::clone(&self.accumulator),
                 Arc::clone(&self.clock),
             )
-            .map_err(|error| {
-                self.status = "captureUnavailable";
-                error
-            })?,
+            .inspect_err(|_| self.status = "captureUnavailable")?,
         );
         self.policy = Some(policy);
         self.window_from = Some(
