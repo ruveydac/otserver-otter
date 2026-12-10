@@ -1,15 +1,14 @@
 use crate::contract::{
     Device, Endpoint, Observation, Source, TopologyLink, format_mac, hex, mac_bytes,
 };
+use crate::neighbor_cache::{Neighbors, expire, retain_neighbor};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 pub const CAPTURE_WINDOW: Duration = Duration::from_secs(30);
-const MAX_NEIGHBORS: usize = 512;
 const MAX_TLVS: usize = 64;
-type Neighbors = BTreeMap<String, (Device, TopologyLink, Instant)>;
 
 pub struct CaptureResult {
     pub devices: Vec<Device>,
@@ -72,28 +71,13 @@ fn collect_neighbors(
     }
 }
 
-fn expire(neighbors: &mut Neighbors, now: Instant) {
-    neighbors.retain(|_, (device, _, seen)| {
-        now.saturating_duration_since(*seen).as_secs()
-            < device.observations[0].raw["ttl"].as_u64().unwrap_or(0)
-    });
-}
-
 fn retain_frame(neighbors: &mut Neighbors, frame: &[u8], local_mac: &str, now: Instant) -> bool {
     let Some((device, link)) = parse(frame, local_mac) else {
         return true;
     };
-    expire(neighbors, now);
     let raw = &device.observations[0].raw;
     let key = format!("{}:{}", device.mac_address, raw["portId"]);
-    if raw["ttl"] == 0 {
-        neighbors.remove(&key);
-    } else if neighbors.len() < MAX_NEIGHBORS || neighbors.contains_key(&key) {
-        neighbors.insert(key, (device, link, now));
-    } else {
-        return false;
-    }
-    true
+    retain_neighbor(neighbors, device, link, key, now)
 }
 
 pub(crate) fn is_cdp_frame(frame: &[u8]) -> bool {
@@ -376,6 +360,7 @@ fn decode_addresses(value: &[u8]) -> Option<Vec<Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::neighbor_cache::MAX_NEIGHBORS;
 
     fn tlv(kind: u16, value: &[u8], packet: &mut Vec<u8>) {
         packet.extend(kind.to_be_bytes());

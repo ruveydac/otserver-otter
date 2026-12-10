@@ -1592,10 +1592,7 @@ fn mac_string(bytes: &[u8]) -> Result<String, String> {
     let bytes: [u8; 6] = bytes
         .try_into()
         .map_err(|_| "PROFINET MAC address was truncated.".to_string())?;
-    Ok(format!(
-        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
-        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]
-    ))
+    Ok(crate::contract::format_mac(&bytes))
 }
 
 fn link_state_port_name(value: u8) -> Option<&'static str> {

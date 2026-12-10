@@ -148,6 +148,123 @@ pub fn interfaces() -> Result<Vec<CaptureInterface>, String> {
     Ok(result)
 }
 
+#[cfg(windows)]
+pub fn interface_ipv4_prefixes(interface: &str) -> Result<Vec<String>, String> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_UNSPEC};
+
+    let selected = windows_scan_interface(interface)?;
+    let mut buffer = adapter_addresses_buffer(|buffer, size| {
+        // SAFETY: GetAdaptersAddresses receives a writable buffer and its exact size.
+        unsafe {
+            GetAdaptersAddresses(
+                AF_UNSPEC as u32,
+                0,
+                std::ptr::null_mut(),
+                buffer.cast::<IP_ADAPTER_ADDRESSES_LH>(),
+                size,
+            )
+        }
+    })
+    .map_err(|status| format!("Could not query Windows adapter prefixes (error {status})."))?;
+    let mut adapter = buffer.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH;
+    while !adapter.is_null() {
+        // SAFETY: the list is owned by `buffer`, returned by GetAdaptersAddresses.
+        let current = unsafe { &*adapter };
+        let name = unsafe {
+            std::ffi::CStr::from_ptr(current.AdapterName.cast())
+                .to_string_lossy()
+                .into_owned()
+        };
+        if name.eq_ignore_ascii_case(&selected.name) {
+            let mut result = Vec::new();
+            let mut unicast = current.FirstUnicastAddress;
+            while !unicast.is_null() {
+                // SAFETY: unicast records are owned by `buffer`.
+                let address = unsafe { &*unicast };
+                if !address.Address.lpSockaddr.is_null()
+                    && unsafe { (*address.Address.lpSockaddr).sa_family as u32 } == AF_INET as u32
+                    && address.OnLinkPrefixLength <= 32
+                {
+                    // SAFETY: AF_INET guarantees a SOCKADDR_IN layout.
+                    let sockaddr = unsafe {
+                        &*(address.Address.lpSockaddr
+                            as *const windows_sys::Win32::Networking::WinSock::SOCKADDR_IN)
+                    };
+                    let ip = std::net::Ipv4Addr::from(u32::from_be(unsafe {
+                        sockaddr.sin_addr.S_un.S_addr
+                    }));
+                    result.push(format!("{ip}/{}", address.OnLinkPrefixLength));
+                }
+                unicast = address.Next;
+            }
+            return Ok(result);
+        }
+        adapter = current.Next;
+    }
+    Ok(Vec::new())
+}
+
+#[cfg(target_os = "linux")]
+pub fn interface_ipv4_prefixes(interface: &str) -> Result<Vec<String>, String> {
+    use std::ffi::{CStr, CString};
+    use std::ptr::{self, NonNull};
+
+    let wanted = CString::new(interface).map_err(|_| "Invalid interface name.".to_string())?;
+    let mut addresses = ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut addresses) } != 0 {
+        return Err(format!(
+            "Could not inspect interface prefixes: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let mut result = Vec::new();
+    let mut current = addresses;
+    while let Some(item_ptr) = NonNull::new(current) {
+        if !item_ptr.as_ptr().is_aligned() {
+            break;
+        }
+        // SAFETY: entries remain valid until the getifaddrs list is freed below.
+        let item = unsafe { item_ptr.as_ref() };
+        if !item.ifa_name.is_null()
+            && !item.ifa_addr.is_null()
+            && !item.ifa_netmask.is_null()
+            && unsafe { CStr::from_ptr(item.ifa_name) }.to_bytes() == wanted.as_bytes()
+            && unsafe { (*item.ifa_addr).sa_family as i32 } == libc::AF_INET
+            && unsafe { (*item.ifa_netmask).sa_family as i32 } == libc::AF_INET
+        {
+            // SAFETY: both sockaddr values have AF_INET family.
+            let address = unsafe { &*(item.ifa_addr.cast::<libc::sockaddr_in>()) };
+            // SAFETY: netmask has the same AF_INET layout.
+            let netmask = unsafe { &*(item.ifa_netmask.cast::<libc::sockaddr_in>()) };
+            let ip = std::net::Ipv4Addr::from(u32::from_be(address.sin_addr.s_addr));
+            let mask = u32::from(std::net::Ipv4Addr::from(u32::from_be(
+                netmask.sin_addr.s_addr,
+            )));
+            let prefix = mask.leading_ones();
+            let expected = if prefix == 0 {
+                0
+            } else {
+                u32::MAX << (32 - prefix)
+            };
+            if mask == expected {
+                result.push(format!("{ip}/{prefix}"));
+            }
+        }
+        current = item.ifa_next;
+    }
+    // SAFETY: addresses is the list returned by getifaddrs.
+    unsafe { libc::freeifaddrs(addresses) };
+    Ok(result)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn interface_ipv4_prefixes(_: &str) -> Result<Vec<String>, String> {
+    Err("Passive discovery is supported on Windows and Linux.".into())
+}
+
 #[cfg(any(windows, test))]
 fn adapter_addresses_buffer(
     mut query: impl FnMut(*mut u8, &mut u32) -> u32,
@@ -292,6 +409,53 @@ pub fn scan(
     Ok(devices.into_values().collect())
 }
 
+#[cfg(windows)]
+pub fn capture_passive(
+    interface: &str,
+    wait: Duration,
+    cancelled: &AtomicBool,
+    mut on_frame: impl FnMut(&[u8]),
+) -> Result<(), String> {
+    let selected = windows_scan_interface(interface)?;
+    let source_mac = interface_mac(&selected)
+        .and_then(|mac| normalize_mac(&mac))
+        .ok_or_else(|| "The selected adapter has no usable MAC address.".to_string())?;
+    let source = mac_bytes(&source_mac).expect("normalized MAC has six octets");
+    if npcap::available() {
+        return npcap::capture_passive(&selected.name, wait, cancelled, |frame| {
+            on_frame(frame);
+            Ok(())
+        });
+    }
+    for frame in windows_capture::capture_on_adapter(&source_mac, wait, cancelled)? {
+        if cancelled.load(Ordering::Relaxed) {
+            break;
+        }
+        if frame_ethertype(&frame) == Some(u16::from_be_bytes(PROFINET_ETHERTYPE))
+            && !passive_frame_matches_interface(&frame, source)
+        {
+            continue;
+        }
+        on_frame(&frame);
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn frame_ethertype(frame: &[u8]) -> Option<u16> {
+    let mut offset = 12;
+    let mut ethertype = u16::from_be_bytes(frame.get(offset..offset + 2)?.try_into().ok()?);
+    offset += 2;
+    for _ in 0..2 {
+        if !matches!(ethertype, 0x8100 | 0x88a8) {
+            break;
+        }
+        ethertype = u16::from_be_bytes(frame.get(offset + 2..offset + 4)?.try_into().ok()?);
+        offset += 4;
+    }
+    Some(ethertype)
+}
+
 fn dcp_response_window(wait: Duration) -> Duration {
     wait.max(DCP_RESPONSE_WINDOW)
 }
@@ -334,10 +498,127 @@ fn insert_passive_dcp_device(
 
 #[cfg(any(windows, test))]
 fn passive_frame_matches_interface(frame: &[u8], selected_mac: [u8; 6]) -> bool {
-    frame.len() >= 14
-        && frame[..6] == selected_mac
-        && frame[6..12] != selected_mac
-        && frame[12..14] == PROFINET_ETHERTYPE
+    if frame.len() < 14 || frame[..6] != selected_mac || frame[6..12] == selected_mac {
+        return false;
+    }
+    let mut offset = 12;
+    let mut ethertype = [frame[offset], frame[offset + 1]];
+    offset += 2;
+    for _ in 0..2 {
+        if !matches!(ethertype, [0x81, 0x00] | [0x88, 0xa8]) {
+            break;
+        }
+        if frame.len() < offset + 4 {
+            return false;
+        }
+        ethertype = [frame[offset + 2], frame[offset + 3]];
+        offset += 4;
+    }
+    ethertype == PROFINET_ETHERTYPE
+}
+
+#[cfg(any(windows, test))]
+fn pktmon_component_ids_for_mac(value: &Value, selected_mac: &str) -> Result<Vec<u32>, String> {
+    fn numeric_id(value: &Value) -> Option<u32> {
+        value
+            .as_u64()
+            .or_else(|| value.as_str()?.parse().ok())
+            .and_then(|value| u32::try_from(value).ok())
+            .filter(|value| *value != 0)
+    }
+
+    fn mac_value(value: &Value) -> Option<String> {
+        if let Some(value) = value.as_str() {
+            return normalize_mac(value);
+        }
+        let bytes = value.as_array()?;
+        if bytes.len() != 6 {
+            return None;
+        }
+        let bytes = bytes
+            .iter()
+            .map(|byte| u8::try_from(byte.as_u64()?).ok())
+            .collect::<Option<Vec<_>>>()?;
+        Some(format_mac(&bytes))
+    }
+
+    fn member<'a>(object: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a Value> {
+        object
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(key))
+            .map(|(_, value)| value)
+    }
+
+    fn component_mac(object: &serde_json::Map<String, Value>) -> Option<String> {
+        member(object, "macAddress")
+            .and_then(mac_value)
+            .or_else(|| {
+                member(object, "detail")
+                    .and_then(Value::as_object)
+                    .and_then(|detail| member(detail, "macAddress"))
+                    .and_then(mac_value)
+            })
+    }
+
+    fn is_network_interface(object: &serde_json::Map<String, Value>) -> bool {
+        let Some(kind) = member(object, "kind").or_else(|| member(object, "type")) else {
+            return true;
+        };
+        match kind {
+            Value::Number(value) => value.as_u64() == Some(1),
+            Value::String(value) => {
+                let value = value.to_ascii_lowercase();
+                value == "nic"
+                    || value.contains("networkinterface")
+                    || value.contains("network interface")
+            }
+            _ => false,
+        }
+    }
+
+    fn visit(value: &Value, selected_mac: &str, components: &mut BTreeMap<u32, BTreeSet<u32>>) {
+        match value {
+            Value::Object(object) => {
+                if is_network_interface(object)
+                    && component_mac(object).as_deref() == Some(selected_mac)
+                    && let Some(id) = member(object, "id").and_then(numeric_id)
+                {
+                    let ids = components.entry(id).or_default();
+                    ids.insert(id);
+                    if let Some(secondary) = member(object, "secondaryId").and_then(numeric_id) {
+                        ids.insert(secondary);
+                    }
+                }
+                for child in object.values() {
+                    visit(child, selected_mac, components);
+                }
+            }
+            Value::Array(values) => {
+                for child in values {
+                    visit(child, selected_mac, components);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let selected_mac = normalize_mac(selected_mac)
+        .ok_or_else(|| "The selected adapter MAC is invalid.".to_string())?;
+    let mut components = BTreeMap::new();
+    visit(value, &selected_mac, &mut components);
+    if components.len() != 1 {
+        return Err(if components.is_empty() {
+            "pktmon could not identify the selected network adapter.".into()
+        } else {
+            "pktmon identified multiple components for the selected network adapter.".into()
+        });
+    }
+    Ok(components
+        .into_values()
+        .next()
+        .unwrap()
+        .into_iter()
+        .collect())
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -968,6 +1249,8 @@ mod windows_capture {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
+    use serde_json::Value;
+
     const CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
     struct CaptureFiles {
@@ -1009,6 +1292,31 @@ mod windows_capture {
     }
 
     pub fn capture(wait: Duration, cancelled: &AtomicBool) -> Result<Vec<Vec<u8>>, String> {
+        capture_components(wait, cancelled, None)
+    }
+
+    pub fn capture_on_adapter(
+        mac_address: &str,
+        wait: Duration,
+        cancelled: &AtomicBool,
+    ) -> Result<Vec<Vec<u8>>, String> {
+        let pktmon = super::npcap::system_directory()?.join("pktmon.exe");
+        let listed = Command::new(&pktmon)
+            .args(["list", "--json"])
+            .output()
+            .map_err(|error| format!("Could not list pktmon components: {error}"))?;
+        command_result("Could not list pktmon components", &listed)?;
+        let components: Value = serde_json::from_slice(&listed.stdout)
+            .map_err(|_| "pktmon returned an invalid component list.".to_string())?;
+        let component_ids = super::pktmon_component_ids_for_mac(&components, mac_address)?;
+        capture_components(wait, cancelled, Some(component_ids))
+    }
+
+    fn capture_components(
+        wait: Duration,
+        cancelled: &AtomicBool,
+        component_ids: Option<Vec<u32>>,
+    ) -> Result<Vec<Vec<u8>>, String> {
         let id = format!(
             "{}-{}",
             std::process::id(),
@@ -1024,9 +1332,14 @@ mod windows_capture {
             pcap,
             active: false,
         };
-        let started = Command::new(&files.pktmon)
-            .args(["start", "--capture", "--comp", "nics", "--pkt-size", "0"])
-            .arg("--file-name")
+        let component_list = component_ids
+            .as_ref()
+            .map(|ids| ids.iter().map(u32::to_string).collect::<Vec<_>>().join(","));
+        let mut command = Command::new(&files.pktmon);
+        command.args(["start", "--capture", "--comp"]);
+        command.arg(component_list.as_deref().unwrap_or("nics"));
+        let started = command
+            .args(["--pkt-size", "0", "--file-name"])
             .arg(&files.etl)
             .args(["--file-size", "32", "--log-mode", "circular"])
             .output()
@@ -1868,6 +2181,58 @@ mod tests {
             selected,
         ));
         assert!(!passive_frame_matches_interface(&[0; 13], selected));
+
+        let mut tagged = frame(selected, remote, PROFINET_ETHERTYPE);
+        tagged.splice(12..14, [0x81, 0, 0, 10, 0x88, 0x92]);
+        assert!(passive_frame_matches_interface(&tagged, selected));
+        assert_eq!(frame_ethertype(&tagged), Some(0x8892));
+    }
+
+    #[test]
+    fn pktmon_component_lookup_is_exact_and_fails_closed_on_ambiguity() {
+        let components = json!({
+            "Components": [
+                {
+                    "Id": 12,
+                    "SecondaryId": 112,
+                    "Kind": 1,
+                    "Detail": { "MacAddress": [0, 1, 2, 3, 4, 5] }
+                },
+                {
+                    "Id": 13,
+                    "Kind": 1,
+                    "Detail": { "MacAddress": [0, 1, 2, 3, 4, 6] }
+                }
+            ]
+        });
+        assert_eq!(
+            pktmon_component_ids_for_mac(&components, "00:01:02:03:04:05").unwrap(),
+            [12, 112],
+        );
+        assert!(
+            pktmon_component_ids_for_mac(&components, "00:01:02:03:04:07")
+                .unwrap_err()
+                .contains("could not identify")
+        );
+        let ambiguous = json!({
+            "Components": [
+                {
+                    "Id": 12,
+                    "Kind": 1,
+                    "Detail": { "MacAddress": "00-01-02-03-04-05" }
+                },
+                {
+                    "Id": 14,
+                    "Kind": 1,
+                    "Detail": { "MacAddress": "00-01-02-03-04-05" }
+                }
+            ]
+        });
+        assert!(
+            pktmon_component_ids_for_mac(&ambiguous, "00:01:02:03:04:05")
+                .unwrap_err()
+                .contains("multiple components")
+        );
     }
 
     fn pnio_record(

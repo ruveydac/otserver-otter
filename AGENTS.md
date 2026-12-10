@@ -140,6 +140,14 @@ instructions are in `README.md`; detailed operator and development guidance foll
   most 32 adapters (technical/friendly names, description, MAC, and up to 16 IPv4/IPv6 addresses) at
   enrollment and during polling; never include credentials in this report or persist protocol
   credential snapshots.
+- Passive management is receive-only and requires an unexpired version-1 policy in an idle poll.
+  An absent, malformed, ambiguous, or expired policy never authorizes capture. Re-resolve the exact
+  selected adapter and require its current MAC to match policy before listening; retain only bounded
+  ARP, LLDP, CDP, and PROFINET DCP evidence allowed by the policy and directly attached ranges.
+  Retry immutable batches with the same ID and body, advance fact baselines only after acknowledgement,
+  and flush the final nonempty batch before starting any scan probes. Stop capture on policy change,
+  revocation, lease loss, adapter change, or site blocking. Coordinate schema changes with OTserver
+  and `otter_management.md`.
 - Persist managed assignment state before starting probes; uncertain interrupted discovery must not
   be replayed. Resume saved uploads/finish by run/import ID. Keep lease heartbeats during scans and
   uploads; cancellation, lease loss, terminal responses, or rejected authentication must prevent stale
@@ -180,7 +188,9 @@ instructions are in `README.md`; detailed operator and development guidance foll
   Active DCP dynamically loads installed Npcap `Packet.dll` from
   its native System32 subdirectory and binds the selected physical adapter by GUID. Driver
   installation must remain explicit and must never be a scan side effect.
-- If Npcap is unavailable, passive Windows discovery uses Microsoft pktmon.
+- If Npcap is unavailable, passive Windows discovery uses Microsoft pktmon. Resolve the selected
+  adapter's component IDs and capture only those components; PROFINET frames also require the
+  selected adapter MAC as destination. Fail closed if pktmon output is missing or ambiguous.
 - Preserve the current OPC UA limits: SecurityPolicy None, no continuation points, batches of at
   most 64 reads, no certificate authentication, and default ports 4840, 4841, and 48400.
 

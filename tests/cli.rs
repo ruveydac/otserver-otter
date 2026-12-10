@@ -204,3 +204,55 @@ fn scan_partial_results_use_the_documented_partial_exit_status() {
     assert_eq!(export["warnings"].as_array().unwrap().len(), 1);
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[test]
+fn an_unparseable_target_fails_as_a_configuration_error_before_the_scan() {
+    let directory = temporary_directory("bad-target");
+    let executable = isolated_binary(
+        &directory,
+        br#"[
+            {"name":"bad-target","targets":["192.168.1.0/33"],"interface":"lo","sourceMac":"00:11:22:33:44:55","noProtocols":true,"noArp":true,"noProfinet":true,"noSnmp":true,"noLldp":true,"noCdp":true}
+        ]"#,
+    );
+    let output_path = directory.join("scan.json");
+    let output = Command::new(executable)
+        .args(["scan", "--ack-authorized", "--output"])
+        .arg(&output_path)
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    // Every configuration failed before any scan started, so the batch
+    // reports the configuration error directly and writes no export.
+    assert!(
+        stderr.contains("error: Configuration \"bad-target\""),
+        "{stderr}"
+    );
+    assert!(stderr.contains("Invalid IPv4 CIDR prefix"), "{stderr}");
+    assert!(!output_path.exists());
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn an_empty_api_key_environment_variable_does_not_shadow_the_configuration() {
+    let directory = temporary_directory("empty-api-key");
+    let executable = isolated_binary(
+        &directory,
+        br#"{"targets":["127.0.0.1"],"interface":"lo","sourceMac":"00:11:22:33:44:55","noProtocols":true,"noArp":true,"noProfinet":true,"noSnmp":true,"noLldp":true,"noCdp":true,"serverUrl":"https://127.0.0.1:9","site":"test-site","apiKey":"stored-key"}"#,
+    );
+    let output_path = directory.join("scan.json");
+    let output = Command::new(executable)
+        .env("OTSERVER_API_KEY", "")
+        .args(["scan", "--ack-authorized", "--output"])
+        .arg(&output_path)
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!stderr.contains("must not be empty"), "{stderr}");
+    // The configuration key was accepted, so the scan ran and wrote its
+    // export before the (unreachable) upload failed.
+    assert!(output_path.exists(), "{stderr}");
+    std::fs::remove_dir_all(directory).unwrap();
+}

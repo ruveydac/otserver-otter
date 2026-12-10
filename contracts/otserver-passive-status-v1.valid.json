@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "batchId": "f27a939c-2a54-4bdb-ac67-b77ceb1c8201",
+  "configurationId": "profile-01",
+  "generation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "interface": "eth1",
+  "from": "2026-12-10T09:00:00Z",
+  "to": "2026-12-10T10:00:00Z",
+  "senders": [
+    {
+      "mac": "02:00:00:00:00:21",
+      "segment": "vlan:10/20",
+      "seenAt": "2026-12-10T09:58:12Z",
+      "protocols": ["lldp", "arp"],
+      "addresses": [
+        {
+          "address": "192.0.2.21",
+          "observedAt": "2026-12-10T09:58:12Z"
+        }
+      ],
+      "ports": [
+        {
+          "source": "lldp",
+          "chassis": { "type": "mac", "value": "02:00:00:00:00:21" },
+          "port": { "type": "interface-name", "value": "port-3" },
+          "observedAt": "2026-12-10T09:46:05Z",
+          "set": { "portVlanId": 20 }
+        }
+      ]
+    },
+    {
+      "mac": "02:00:00:00:00:22",
+      "segment": "untagged",
+      "seenAt": "2026-12-10T09:59:00Z",
+      "protocols": ["arp"]
+    }
+  ]
+}

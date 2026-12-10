@@ -3,8 +3,8 @@ mod controller;
 pub mod gui;
 use clap::{ArgAction, Args, Parser, Subcommand};
 use otserver_otter::contract::{
-    Device, InterfaceRef, ScanExport, ScanInfo, ScannerInfo, Source, TopologyLink, merge_devices,
-    unique_ip_identities, validate, validate_json,
+    Device, InterfaceRef, ScanExport, ScanInfo, ScannerInfo, Source, TopologyLink, mac_bytes,
+    merge_devices, reject_credential_values, unique_ip_identities, validate, validate_json,
 };
 use otserver_otter::{discovery, profinet, protocols, snmp};
 use serde::{Deserialize, Serialize};
@@ -749,12 +749,19 @@ pub fn prepare_scans(
     for (name, config) in configs {
         match resolve_scan(args.clone(), config, environment_api_key.clone()) {
             Ok(options) => {
-                let output_key = output_path_key(&options.output)?;
+                let output_key = match output_path_key(&options.output) {
+                    Ok(key) => key,
+                    Err(error) => {
+                        failures.push(format!("Configuration {name:?}: {error}"));
+                        continue;
+                    }
+                };
                 if let Some(existing) = outputs.insert(output_key, name.clone()) {
-                    return Err(format!(
-                        "Configurations {existing:?} and {name:?} resolve to the same output path {}.",
+                    failures.push(format!(
+                        "Configuration {name:?} resolves to the same output path {} as configuration {existing:?}.",
                         options.output.display()
                     ));
+                    continue;
                 }
                 scans.push(ConfiguredScan { name, options });
             }
@@ -864,12 +871,21 @@ pub fn resolve_scan(
     if targets.is_empty() {
         return Err("At least one --target or config targets entry is required.".into());
     }
+    // Fail bad target syntax before the scan starts, so it becomes a per-config
+    // failure instead of an export-less mid-scan error.
+    discovery::expand_targets(&targets)?;
 
     let interface = nonempty(args.interface.or(config.interface), "interface")?;
     let source_mac = nonempty(args.source_mac.or(config.source_mac), "sourceMac")?;
     let server_url = optional_nonempty(args.server_url.or(config.server_url), "serverUrl")?;
     let site = optional_nonempty(args.site.or(config.site), "site")?;
-    let api_key = optional_nonempty(environment_api_key.or(config.api_key), "apiKey")?;
+    let api_key = optional_nonempty(
+        // An exported-but-empty variable must not shadow the config file's key.
+        environment_api_key
+            .filter(|value| !value.is_empty())
+            .or(config.api_key),
+        "apiKey",
+    )?;
     let upload = match (server_url, site, api_key) {
         (None, None, None) => None,
         (Some(server_url), Some(site), Some(api_key)) => Some(UploadOptions {
@@ -1254,12 +1270,24 @@ pub fn nonempty_opt(value: &str) -> Option<String> {
 fn import_endpoint(server_url: &str) -> Result<reqwest::Url, String> {
     let mut endpoint = reqwest::Url::parse(server_url)
         .map_err(|error| format!("serverUrl is invalid: {error}"))?;
+    // Same policy as the controller: HTTPS everywhere, HTTP only for loopback,
+    // and never an API key embedded in the URL.
     if !matches!(endpoint.scheme(), "http" | "https")
         || endpoint.cannot_be_a_base()
         || endpoint.query().is_some()
         || endpoint.fragment().is_some()
+        || !endpoint.username().is_empty()
+        || endpoint.password().is_some()
+        || (endpoint.scheme() == "http"
+            && !matches!(
+                endpoint.host_str(),
+                Some("localhost" | "127.0.0.1" | "[::1]")
+            ))
     {
-        return Err("serverUrl must be an HTTP(S) base URL without a query or fragment.".into());
+        return Err(
+            "serverUrl must be an HTTPS base URL (HTTP is limited to loopback) without credentials, a query, or a fragment."
+                .into(),
+        );
     }
     endpoint.set_path(&format!(
         "{}/api/asset-imports",
@@ -1695,6 +1723,7 @@ async fn scan_with_cdp_capture(
         errors,
     };
     validate(&scan)?;
+    reject_credential_values(&scan, &credential_values(options))?;
     write_atomic(
         &options.output,
         &serde_json::to_vec_pretty(&scan).map_err(|error| error.to_string())?,
@@ -2014,18 +2043,21 @@ async fn send_import(
     if !status.is_success() {
         return Err(format!(
             "OTserver import failed ({status}): {}",
-            String::from_utf8_lossy(body)
-                .chars()
-                .take(500)
-                .collect::<String>()
+            safe_diagnostic_text(&String::from_utf8_lossy(body))
         ));
     }
     let response: CreateImportResponse = serde_json::from_slice(body)
         .map_err(|error| format!("OTserver returned an invalid import response: {error}"))?;
     if response.doc.status != "completed" {
-        return Err(response.doc.error.clone().unwrap_or_else(|| {
-            format!("OTserver import ended with status {}.", response.doc.status)
-        }));
+        // Server-supplied text is bounded and control-neutralized; never forward
+        // arbitrary proxy or server content into CLI/GUI logs.
+        return Err(match response.doc.error.as_deref() {
+            Some(error) => format!("OTserver import failed: {}", safe_diagnostic_text(error)),
+            None => format!(
+                "OTserver import ended with status {}.",
+                safe_diagnostic_text(&response.doc.status)
+            ),
+        });
     }
     Ok(response.doc)
 }
@@ -2622,7 +2654,10 @@ fn apply_snmp_probe(
     links.append(&mut result.links);
     let updated_mac = result.identity_mac.clone();
     if let Some(mac) = result.identity_mac {
-        if let Some(device) = devices.iter_mut().find(|device| device.mac_address == mac) {
+        if let Some(device) = devices
+            .iter_mut()
+            .find(|device| same_mac(&device.mac_address, &mac))
+        {
             device.ip_addresses.push(ip);
             if let Some(observation) = result.observation {
                 device.observations.push(observation);
@@ -2643,7 +2678,9 @@ fn apply_snmp_probe(
         unresolved.push(observation);
     }
     if let Some(mac) = updated_mac
-        && let Some(device) = devices.iter().find(|device| device.mac_address == mac)
+        && let Some(device) = devices
+            .iter()
+            .find(|device| same_mac(&device.mac_address, &mac))
     {
         logger.device(configuration, device);
     }
@@ -2724,10 +2761,11 @@ fn apply_probe(
             }
         }
     }
-    if let Some(device) = mac
-        .as_deref()
-        .and_then(|mac| devices.iter_mut().find(|device| device.mac_address == mac))
-    {
+    if let Some(device) = mac.as_deref().and_then(|mac| {
+        devices
+            .iter_mut()
+            .find(|device| same_mac(&device.mac_address, mac))
+    }) {
         device.observations.append(&mut result.observations);
         device.ports.append(&mut result.ports);
         logger.device(configuration, device);
@@ -2735,6 +2773,48 @@ fn apply_probe(
         unresolved.append(&mut result.observations);
     }
     failed
+}
+
+/// Compare MACs by parsed bytes so a formatting mismatch (lowercase, dashed)
+/// cannot duplicate a device and fail the whole export at validate time.
+fn same_mac(left: &str, right: &str) -> bool {
+    match (mac_bytes(left), mac_bytes(right)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Configured credential values that must never appear in an export.
+fn credential_values(options: &ScanOptions) -> Vec<String> {
+    let mut secrets = Vec::new();
+    for settings in &options.snmp {
+        secrets.extend(
+            [
+                settings.community.as_deref(),
+                settings.auth_password.as_deref(),
+                settings.privacy_password.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned),
+        );
+    }
+    for credential in &options.opcua.credentials {
+        if let Some(password) = credential
+            .password
+            .as_deref()
+            .filter(|value| !value.is_empty())
+        {
+            secrets.push(password.to_owned());
+        }
+    }
+    if let Some(upload) = &options.upload
+        && !upload.api_key.is_empty()
+    {
+        secrets.push(upload.api_key.clone());
+    }
+    secrets
 }
 
 async fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -3143,7 +3223,14 @@ mod tests {
         let mut cli = args();
         cli.output = Some("same.json".into());
 
-        assert!(prepare_scans(cli, configs, None).is_err());
+        // A collision is a per-configuration failure so the rest of the batch
+        // still runs (documented continue-after-failure semantics): the first
+        // configuration keeps the path, later ones fail.
+        let (scans, failures) = prepare_scans(cli, configs, None).unwrap();
+        assert_eq!(scans.len(), 1);
+        assert_eq!(scans[0].name, "Line A");
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].contains("same output path"));
     }
 
     #[test]
@@ -3160,10 +3247,11 @@ mod tests {
             ),
         ];
 
-        assert!(matches!(
-            prepare_scans(args(), configs, None),
-            Err(error) if error.contains("same output path")
-        ));
+        let (scans, failures) = prepare_scans(args(), configs, None).unwrap();
+        assert_eq!(scans.len(), 1);
+        assert_eq!(scans[0].name, "Relative");
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].contains("same output path"));
     }
 
     #[test]
@@ -3179,11 +3267,11 @@ mod tests {
         let configs = vec![
             (
                 "Line A".into(),
-                complete_config("Line A", "invalid-a", "a.json"),
+                complete_config("Line A", "192.0.2.0/30", "a.json"),
             ),
             (
                 "Line B".into(),
-                complete_config("Line B", "invalid-b", "b.json"),
+                complete_config("Line B", "192.0.2.4/30", "b.json"),
             ),
         ];
         let (scans, failures) = prepare_scans(args(), configs, None).unwrap();
@@ -3191,6 +3279,9 @@ mod tests {
 
         let result = run_scan_batch(&scans, &StdoutLogger, &Arc::new(AtomicBool::new(false))).await;
 
+        // Both scans fail because "test-interface" does not exist; the source
+        // MAC refresh errors out before any probe traffic, and the batch keeps
+        // going instead of aborting.
         assert_eq!(result.failures.len(), 2);
         assert!(!result.cancelled);
     }
@@ -3950,6 +4041,14 @@ mod tests {
     }
 
     #[test]
+    fn same_mac_compares_parsed_bytes_ignoring_formatting() {
+        assert!(same_mac("00:1a:2b:3c:4d:5e", "00:1A:2B:3C:4D:5E"));
+        assert!(same_mac("00-1a-2b-3c-4d-5e", "00:1A:2B:3C:4D:5E"));
+        assert!(!same_mac("00:1A:2B:3C:4D:5E", "00:1A:2B:3C:4D:5F"));
+        assert!(!same_mac("not-a-mac", "not-a-mac"));
+    }
+
+    #[test]
     fn pnio_warning_targets_are_normalized_without_accepting_arbitrary_text() {
         assert_eq!(
             pnio_warning_target("PROFINET PNIO skipped for 192.0.2.1: outside scope"),
@@ -3980,6 +4079,22 @@ mod tests {
             "https://otserver.example/?token=secret",
             "https://otserver.example/#fragment",
             "mailto:ops@example.com",
+        ] {
+            assert!(import_endpoint(input).is_err(), "accepted {input}");
+        }
+        // Direct uploads follow the controller policy: HTTPS everywhere, HTTP
+        // only for loopback, and never embedded credentials.
+        for input in [
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+            "http://[::1]:3000",
+        ] {
+            assert!(import_endpoint(input).is_ok(), "rejected {input}");
+        }
+        for input in [
+            "http://otserver.example",
+            "https://user:pass@otserver.example",
+            "http://user@localhost:3000",
         ] {
             assert!(import_endpoint(input).is_err(), "accepted {input}");
         }

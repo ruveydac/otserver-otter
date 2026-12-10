@@ -596,12 +596,28 @@ async fn polling_retries_connection_loss_every_five_minutes_and_recovers() {
     };
     for seconds in [45, 300, 300, 300, 60] {
         assert_eq!(
-            poll_once(&mut api, store.get(), &mut state, 30, true).await,
+            poll_once(
+                &mut api,
+                store.get(),
+                &mut state,
+                &mut PassiveSession::default(),
+                30,
+                true
+            )
+            .await,
             Ok(Duration::from_secs(seconds))
         );
     }
     assert_eq!(
-        poll_once(&mut api, store.get(), &mut state, 30, true).await,
+        poll_once(
+            &mut api,
+            store.get(),
+            &mut state,
+            &mut PassiveSession::default(),
+            30,
+            true
+        )
+        .await,
         Err(Error::Auth)
     );
     let requests = task.await.unwrap();
@@ -645,7 +661,15 @@ async fn idle_poll_retries_failed_update_cleanup_and_clears_completed_ids() {
         .unwrap();
 
     assert_eq!(
-        poll_once(&mut api, store.get(), &mut state, 30, true).await,
+        poll_once(
+            &mut api,
+            store.get(),
+            &mut state,
+            &mut PassiveSession::default(),
+            30,
+            true
+        )
+        .await,
         Ok(Duration::from_secs(30))
     );
     let update_state = store.get().load_update_state().unwrap();
@@ -683,7 +707,15 @@ async fn polling_retries_an_offline_controller_without_losing_retained_work() {
     drop(listener);
     for _ in 0..2 {
         assert_eq!(
-            poll_once(&mut api, store.get(), &mut state, 30, true).await,
+            poll_once(
+                &mut api,
+                store.get(),
+                &mut state,
+                &mut PassiveSession::default(),
+                30,
+                true
+            )
+            .await,
             Ok(Duration::from_secs(300))
         );
         assert!(state.assignment.as_ref().unwrap().phase == Phase::Finishing);
@@ -705,7 +737,15 @@ async fn polling_retries_an_offline_controller_without_losing_retained_work() {
         ],
     );
     assert_eq!(
-        poll_once(&mut api, store.get(), &mut state, 30, true).await,
+        poll_once(
+            &mut api,
+            store.get(),
+            &mut state,
+            &mut PassiveSession::default(),
+            30,
+            true
+        )
+        .await,
         Ok(Duration::from_secs(30))
     );
     let requests = task.await.unwrap();
@@ -720,7 +760,8 @@ fn poll_requires_a_supported_action_and_assignment_shape() {
     assert!(matches!(
         serde_json::from_value::<Poll>(json!({"action":"idle","retryAfterSeconds":30})).unwrap(),
         Poll::Idle {
-            retry_after_seconds: 30
+            retry_after_seconds: 30,
+            ..
         }
     ));
     assert!(matches!(
@@ -1018,7 +1059,15 @@ async fn rejected_configuration_reports_a_specific_reason_without_discovery() {
     };
     let mut job = assignment(&api);
     job.configuration["serverUrl"] = json!("https://another-controller.example");
-    execute(&api, store.get(), &mut state, job).await.unwrap();
+    execute(
+        &api,
+        store.get(),
+        &mut state,
+        &mut PassiveSession::default(),
+        job,
+    )
+    .await
+    .unwrap();
     let run = store.get().load().unwrap().assignment.unwrap();
     assert!(
         run.message
@@ -1052,8 +1101,46 @@ async fn assigned_run_persists_a_protocol_disabled_scan_then_uploads_and_finishe
     job.configuration["noSnmp"] = json!(true);
     job.configuration["noLldp"] = json!(true);
     job.configuration["noCdp"] = json!(true);
+    job.configuration["passiveEnabled"] = json!(true);
+    job.configuration["passiveIdle"] = json!(true);
+    job.configuration["reportMinutes"] = json!(60);
+    let now = OffsetDateTime::now_utc();
+    let timestamp = |value: OffsetDateTime| value.format(&Rfc3339).unwrap();
+    let mut passive = PassiveSession::default();
+    passive.policy = Some(otserver_otter::passive::PassivePolicy {
+        configuration_id: "profile1".into(),
+        expires_at: timestamp(now + time::Duration::minutes(5)),
+        generation: "a".repeat(64),
+        interface: interface.name.clone(),
+        adapter_mac: Some(otserver_otter::profinet::interface_mac(interface).unwrap()),
+        interval_minutes: 60,
+        protocols: otserver_otter::passive::Protocols {
+            arp: true,
+            cdp: true,
+            io_link: false,
+            lldp: true,
+            profinet: true,
+        },
+        ranges: vec!["192.0.2.0/24".into()],
+        version: 1,
+    });
+    passive.window_from = Some(timestamp(now - time::Duration::minutes(1)));
+    passive
+        .accumulator
+        .lock()
+        .unwrap()
+        .observe(otserver_otter::passive::Observation {
+            mac: "02:00:00:00:00:21".into(),
+            segment: "untagged".into(),
+            protocol: "arp".into(),
+            observed_at: timestamp(now - time::Duration::seconds(1)),
+            address: None,
+            port: None,
+        });
     let lease = job.lease_expires_at.clone();
     let (api, task) = server(vec![
+        (200, json!({"cancelRequested":false,"leaseExpiresAt":lease})),
+        (200, json!({"queued":true,"status":"accepted"})),
         (200, json!({"status":"running"})),
         (200, json!({"cancelRequested":false,"leaseExpiresAt":lease})),
         (200, json!({"cancelRequested":false,"leaseExpiresAt":lease})),
@@ -1069,7 +1156,9 @@ async fn assigned_run_persists_a_protocol_disabled_scan_then_uploads_and_finishe
         ..State::default()
     };
 
-    execute(&api, store.get(), &mut state, job).await.unwrap();
+    execute(&api, store.get(), &mut state, &mut passive, job)
+        .await
+        .unwrap();
 
     let run = state.assignment.as_ref().unwrap();
     assert!(run.phase == Phase::Terminal);
@@ -1080,10 +1169,50 @@ async fn assigned_run_persists_a_protocol_disabled_scan_then_uploads_and_finishe
     assert!(export.devices.is_empty());
     assert!(store.log().is_empty());
     let requests = task.await.unwrap();
-    assert_eq!(requests.len(), 6);
-    assert!(requests[0].starts_with("POST /api/otter/v1/runs/run1/start "));
-    assert!(requests[4].starts_with("POST /api/asset-imports "));
-    assert!(requests[5].starts_with("POST /api/otter/v1/runs/run1/finish "));
+    assert_eq!(requests.len(), 8);
+    assert!(requests[0].starts_with("POST /api/otter/v1/runs/run1/heartbeat "));
+    assert!(requests[1].starts_with("POST /api/otter/v1/passive-status "));
+    assert!(requests[1].contains("\"mac\":\"02:00:00:00:00:21\""));
+    assert!(requests[2].starts_with("POST /api/otter/v1/runs/run1/start "));
+    assert!(requests[6].starts_with("POST /api/asset-imports "));
+    assert!(requests[7].starts_with("POST /api/otter/v1/runs/run1/finish "));
+}
+
+#[tokio::test]
+async fn dropping_passive_session_signals_worker_cancellation() {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let capture = PassiveCapture {
+        cancel: Arc::clone(&cancelled),
+        worker: tokio::task::spawn_blocking(|| Ok::<(), String>(())),
+        policy: Arc::new(RwLock::new(otserver_otter::passive::PassivePolicy {
+            configuration_id: "profile1".into(),
+            expires_at: "2099-01-01T00:00:00Z".into(),
+            generation: "a".repeat(64),
+            interface: "eth0".into(),
+            adapter_mac: Some("02:00:00:00:00:01".into()),
+            interval_minutes: 60,
+            protocols: otserver_otter::passive::Protocols {
+                arp: true,
+                cdp: true,
+                io_link: false,
+                lldp: true,
+                profinet: true,
+            },
+            ranges: vec!["192.0.2.0/24".into()],
+            version: 1,
+        })),
+        generation: "a".repeat(64),
+        local_mac: "02:00:00:00:00:01".into(),
+        interface: "eth0".into(),
+        attached_ranges: vec![],
+        expiry_local_ms: Arc::new(AtomicI64::new(i64::MAX)),
+    };
+    let mut passive = PassiveSession::default();
+    passive.capture = Some(capture);
+
+    drop(passive);
+
+    assert!(cancelled.load(Ordering::Relaxed));
 }
 
 #[test]
@@ -1328,9 +1457,15 @@ async fn recovered_scanning_assignment_is_failed_without_rescanning_or_uploading
         }),
         ..State::default()
     };
-    execute(&api, store.get(), &mut state, assignment(&api))
-        .await
-        .unwrap();
+    execute(
+        &api,
+        store.get(),
+        &mut state,
+        &mut PassiveSession::default(),
+        assignment(&api),
+    )
+    .await
+    .unwrap();
     assert!(state.assignment.unwrap().phase == Phase::Terminal);
     let requests = task.await.unwrap();
     assert!(requests[0].starts_with("POST /api/otter/v1/runs/run1/finish "));
@@ -1506,9 +1641,15 @@ async fn failure_reason_survives_a_failed_finish_request_and_restart() {
         recovered.assignment.as_ref().unwrap().message.as_deref(),
         Some(reason)
     );
-    execute(&api, store.get(), &mut recovered, assignment(&api))
-        .await
-        .unwrap();
+    execute(
+        &api,
+        store.get(),
+        &mut recovered,
+        &mut PassiveSession::default(),
+        assignment(&api),
+    )
+    .await
+    .unwrap();
     let requests = task.await.unwrap();
     assert!(requests.iter().all(|request| request.contains(reason)));
     assert!(recovered.assignment.unwrap().phase == Phase::Terminal);
@@ -1574,12 +1715,24 @@ async fn recovered_ready_assignment_uploads_once_and_finishes_separately_from_qu
         }),
         ..State::default()
     };
-    execute(&api, store.get(), &mut state, assignment(&api))
-        .await
-        .unwrap();
-    execute(&api, store.get(), &mut state, assignment(&api))
-        .await
-        .unwrap();
+    execute(
+        &api,
+        store.get(),
+        &mut state,
+        &mut PassiveSession::default(),
+        assignment(&api),
+    )
+    .await
+    .unwrap();
+    execute(
+        &api,
+        store.get(),
+        &mut state,
+        &mut PassiveSession::default(),
+        assignment(&api),
+    )
+    .await
+    .unwrap();
     let requests = task.await.unwrap();
     let uploads: Vec<_> = requests
         .iter()
@@ -1747,7 +1900,14 @@ async fn exhausted_uploads_report_failure_and_retry_only_finishing() {
     let store = PrivateStore::new();
     let mut state = ready_upload(store.get(), 6);
     assert_eq!(
-        execute(&api, store.get(), &mut state, assignment(&api)).await,
+        execute(
+            &api,
+            store.get(),
+            &mut state,
+            &mut PassiveSession::default(),
+            assignment(&api)
+        )
+        .await,
         Err(Error::Retry)
     );
     let mut recovered = store.get().load().unwrap();
@@ -1755,9 +1915,15 @@ async fn exhausted_uploads_report_failure_and_retry_only_finishing() {
     assert!(run.phase == Phase::Finishing);
     assert_eq!(run.status, "failed");
     assert_eq!(run.message, Some(Error::UploadRetriesExhausted.to_string()));
-    execute(&api, store.get(), &mut recovered, assignment(&api))
-        .await
-        .unwrap();
+    execute(
+        &api,
+        store.get(),
+        &mut recovered,
+        &mut PassiveSession::default(),
+        assignment(&api),
+    )
+    .await
+    .unwrap();
     let requests = task.await.unwrap();
     assert_eq!(requests.len(), 4);
     assert!(requests[2..].iter().all(|request| {
@@ -1837,7 +2003,7 @@ fn lease_deadline_accepts_thirty_minutes_but_respects_shorter_server_deadlines()
         let expiry = (OffsetDateTime::now_utc() + time::Duration::seconds(seconds))
             .format(&Rfc3339)
             .unwrap();
-        let remaining = lease_deadline(&expiry).unwrap() - Instant::now();
+        let remaining = lease_deadline(&expiry, 0).unwrap() - Instant::now();
         assert!(remaining <= Duration::from_secs(expected));
         assert!(remaining >= Duration::from_secs(expected - 1));
     }
@@ -1849,7 +2015,52 @@ fn lease_deadline_rejects_expiry_within_the_safety_margin() {
         let expiry = (OffsetDateTime::now_utc() + time::Duration::seconds(seconds))
             .format(&Rfc3339)
             .unwrap();
-        assert_eq!(lease_deadline(&expiry), Err(Error::Terminal));
+        assert_eq!(lease_deadline(&expiry, 0), Err(Error::Terminal));
+    }
+}
+
+fn imf_fixdate(when: OffsetDateTime) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    // The parser ignores the day name; any valid three-letter name works.
+    format!(
+        "Thu, {:02} {} {:04} {:02}:{:02}:{:02} GMT",
+        when.day(),
+        MONTHS[when.month() as usize - 1],
+        when.year(),
+        when.hour(),
+        when.minute(),
+        when.second(),
+    )
+}
+
+#[test]
+fn lease_deadline_accounts_for_server_clock_skew() {
+    let expiry = (OffsetDateTime::now_utc() + time::Duration::seconds(120))
+        .format(&Rfc3339)
+        .unwrap();
+    // A server 60 s ahead of the scanner leaves only ~55 s of usable lease.
+    let remaining = lease_deadline(&expiry, 60).unwrap() - Instant::now();
+    assert!(remaining <= Duration::from_secs(60));
+    assert!(remaining >= Duration::from_secs(54));
+    // Skew beyond the safety margin fails closed.
+    assert_eq!(lease_deadline(&expiry, 116), Err(Error::Terminal));
+}
+
+#[test]
+fn http_date_offset_parses_fixdate_and_rejects_garbage() {
+    let header = imf_fixdate(OffsetDateTime::now_utc() + time::Duration::seconds(300));
+    let offset = http_date_offset(&header).unwrap();
+    assert!((295..=305).contains(&offset), "unexpected offset {offset}");
+    for invalid in [
+        "",
+        "not a date",
+        "Wed, 10 Dec 2025 12:00:00 EST",
+        "Wed, 32 Dec 2025 12:00:00 GMT",
+        "Wed, 10 Dec 2025 25:00:00 GMT",
+    ] {
+        assert_eq!(http_date_offset(invalid), None, "{invalid}");
     }
 }
 
@@ -1892,6 +2103,39 @@ async fn failed_queued_import_retries_by_id_once_without_reuploading() {
     imports(&api, store.get(), &mut state).await.unwrap();
     assert!(state.pending_imports.is_empty());
     assert!(task.await.unwrap()[1].starts_with("POST /api/asset-imports/import1/retry "));
+}
+
+#[tokio::test]
+async fn queued_import_retry_survives_a_transient_retry_post_failure() {
+    let (api, task) = server(vec![
+        (200, json!({"id":"import1","status":"failed"})),
+        (503, json!({"error":"busy"})),
+        (200, json!({"id":"import1","status":"failed"})),
+        (200, json!({"doc":{"id":"import1","status":"pending"}})),
+    ])
+    .await;
+    let store = PrivateStore::new();
+    let mut state = State {
+        pending_imports: vec![PendingImport {
+            id: "import1".into(),
+            status: "pending".into(),
+            retries: 0,
+        }],
+        ..State::default()
+    };
+    assert!(matches!(
+        imports(&api, store.get(), &mut state).await,
+        Err(Error::Retry)
+    ));
+    // An unconfirmed retry restores the budget so the next poll requests it
+    // again instead of silently losing it.
+    assert_eq!(store.get().load().unwrap().pending_imports[0].retries, 0);
+    imports(&api, store.get(), &mut state).await.unwrap();
+    assert_eq!(state.pending_imports[0].status, "pending");
+    assert_eq!(state.pending_imports[0].retries, 1);
+    let requests = task.await.unwrap();
+    assert!(requests[1].starts_with("POST /api/asset-imports/import1/retry "));
+    assert!(requests[3].starts_with("POST /api/asset-imports/import1/retry "));
 }
 
 #[tokio::test]
@@ -2331,7 +2575,15 @@ async fn cancellation_poll_finishes_the_matching_run_without_starting_it() {
     };
 
     assert_eq!(
-        poll_once(&mut api, store.get(), &mut state, 45, true).await,
+        poll_once(
+            &mut api,
+            store.get(),
+            &mut state,
+            &mut PassiveSession::default(),
+            45,
+            true
+        )
+        .await,
         Ok(Duration::from_secs(45))
     );
     let run = state.assignment.as_ref().unwrap();
@@ -2381,7 +2633,15 @@ async fn polling_rotates_a_near_expiry_credential_before_reporting_and_clamps_id
         .unwrap();
 
     assert_eq!(
-        poll_once(&mut api, store.get(), &mut state, 30, true).await,
+        poll_once(
+            &mut api,
+            store.get(),
+            &mut state,
+            &mut PassiveSession::default(),
+            30,
+            true
+        )
+        .await,
         Ok(Duration::from_secs(300))
     );
     assert_eq!(api.credential, rotated.credential);

@@ -364,6 +364,13 @@ impl Store {
             state.credential_key = Some(key);
             state.file_credential = None;
         } else {
+            if !force_file {
+                // Make the downgrade visible; the file copy is only cleared on a
+                // later successful keyring write, which may be a rotation away.
+                self.log.warn(
+                    "The OS credential store is unavailable; the machine credential is retained in the private state file until a later successful keyring write.",
+                );
+            }
             state.file_credential = Some(Credential {
                 credential: credential.credential.clone(),
                 credential_expires_at: credential.credential_expires_at.clone(),

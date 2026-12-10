@@ -13,6 +13,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 
+/// Bound the retained GUI log so large scans cannot grow memory or make every
+/// repaint re-lay out megabytes of text.
+const MAX_LOG_LINES: usize = 10_000;
+const LOG_TRIM_CHUNK: usize = 1_000;
+
 pub struct GuiLogger {
     sender: Sender<ScanMessage>,
 }
@@ -108,12 +113,20 @@ fn with_added_configuration(
             None => format!("{stem}-{suffix}"),
         };
         let candidate = base.with_file_name(filename);
-        if values.iter().all(|config| {
-            config
-                .output
-                .as_deref()
-                .unwrap_or_else(|| Path::new("otserver-scan.json"))
-                != candidate
+        // Compare canonical keys so aliases like "./scan-2.json" cannot slip
+        // past the check and collide after canonicalization at run time.
+        let candidate_key = crate::output_path_key(&candidate).ok();
+        if candidate_key.is_none_or(|key| {
+            values.iter().all(|config| {
+                crate::output_path_key(
+                    config
+                        .output
+                        .as_deref()
+                        .unwrap_or_else(|| Path::new("otserver-scan.json")),
+                )
+                .ok()
+                .is_none_or(|existing| existing != key)
+            })
         }) {
             added.output = Some(candidate);
             break;
@@ -289,6 +302,7 @@ pub struct GuiApp {
 
     interfaces: Vec<CaptureInterface>,
     log_text: String,
+    log_line_count: usize,
     status: String,
     config_save_result: Option<Result<String, String>>,
     is_scanning: bool,
@@ -366,6 +380,7 @@ impl GuiApp {
             ack_authorized: false,
             interfaces,
             log_text: format!("{}\n", format_log_line("OTserver Otter GUI ready.")),
+            log_line_count: 1,
             status: "Ready".to_string(),
             config_save_result: None,
             is_scanning: false,
@@ -628,8 +643,26 @@ impl GuiApp {
     }
 
     fn append_log(&mut self, message: &str) {
-        self.log_text.push_str(&format_log_line(message));
+        self.push_log(&format_log_line(message));
+    }
+
+    fn push_log(&mut self, line: &str) {
+        self.log_text.push_str(line);
         self.log_text.push('\n');
+        self.log_line_count += 1;
+        if self.log_line_count > MAX_LOG_LINES + LOG_TRIM_CHUNK {
+            // Retain only the newest lines so a large scan cannot grow memory
+            // or re-lay out megabytes of text on every repaint. Trimming in
+            // chunks keeps appends amortized O(line).
+            let dropped = self.log_line_count - MAX_LOG_LINES;
+            self.log_text = self
+                .log_text
+                .lines()
+                .skip(dropped)
+                .map(|line| format!("{line}\n"))
+                .collect();
+            self.log_line_count = MAX_LOG_LINES;
+        }
     }
 
     #[cfg(windows)]
@@ -827,10 +860,7 @@ impl GuiApp {
             .unwrap_or_default();
         for message in scan_messages {
             match message {
-                ScanMessage::Log(message) => {
-                    self.log_text.push_str(&message);
-                    self.log_text.push('\n');
-                }
+                ScanMessage::Log(message) => self.push_log(&message),
                 ScanMessage::Devices(devices) => {
                     merge_assets(&mut self.assets, devices);
                     if self.selected_asset.as_ref().is_some_and(|selected| {
@@ -972,6 +1002,7 @@ impl GuiApp {
                         .clicked()
                     {
                         self.log_text.clear();
+                        self.log_line_count = 0;
                     }
                 });
                 ui.separator();

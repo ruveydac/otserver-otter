@@ -16,7 +16,8 @@ use std::io::{Read, Write};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Mutex, RwLock};
 use std::time::Duration;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::time::Instant;
@@ -153,11 +154,15 @@ struct ScannerReport {
     build_target: &'static str,
     os_version: String,
     binary_digest: String,
-    capabilities: [&'static str; 3],
+    capabilities: [&'static str; 4],
     interfaces: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     computer_name: Option<String>,
     network_adapters: Vec<NetworkAdapterReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    passive_dropped: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    passive_status: Option<&'static str>,
 }
 
 #[cfg(target_os = "linux")]
@@ -266,10 +271,12 @@ fn scanner_report() -> Result<ScannerReport, Error> {
         build_target: otserver_otter::update::BUILD_TARGET,
         os_version: os_version(),
         binary_digest: current_binary_digest()?,
-        capabilities: ["scan-v2", "controller-v1", "update-v1"],
+        capabilities: ["scan-v2", "controller-v1", "update-v1", "passive-v1"],
         interfaces,
         computer_name,
         network_adapters,
+        passive_dropped: None,
+        passive_status: None,
     })
 }
 
@@ -302,6 +309,8 @@ enum Poll {
     Idle {
         #[serde(rename = "retryAfterSeconds")]
         retry_after_seconds: u64,
+        #[serde(default)]
+        passive: Option<otserver_otter::passive::PassivePolicy>,
     },
     Run {
         run: Assignment,
@@ -440,6 +449,7 @@ enum Error {
     UploadRetriesExhausted,
     Auth,
     Forbidden,
+    PassiveConflict,
     NotFound,
     Terminal,
     UpdateHandoff,
@@ -456,6 +466,7 @@ impl std::fmt::Display for Error {
             Self::UploadRetriesExhausted => "Scan result upload failed after the initial attempt and 5 retries. Local scan result retained.",
             Self::Auth => "Scanner credential is expired or not accepted. Verify --server-url, OS account, and --state-dir; re-enroll if the controller revoked it.",
             Self::Forbidden => "Controller denied this operation (HTTP 403). The scanner credential may still be valid; check server-side permissions and logs.",
+            Self::PassiveConflict => "Controller rejected a passive batch ID because its content conflicted with an earlier submission.",
             Self::NotFound => "Queued import no longer exists on the controller.",
             Self::Terminal => "Run is no longer active; local results retained.",
             Self::UpdateHandoff => "The verified update helper is applying this release; the controller will restart.",
@@ -472,6 +483,9 @@ struct Api {
     credential: String,
     queued_imports: bool,
     log: log::Log,
+    // Server clock minus local clock in seconds, estimated from HTTP Date headers.
+    clock_skew_seconds: std::sync::atomic::AtomicI64,
+    retry_after_seconds: AtomicU64,
 }
 
 fn base_url(input: &str) -> Result<Url, Error> {
@@ -527,14 +541,53 @@ fn validate_credential(credential: &Credential) -> Result<(), Error> {
     Ok(())
 }
 
-fn lease_deadline(input: &str) -> Result<Instant, Error> {
-    let remaining = expires_at(input)? - OffsetDateTime::now_utc();
+fn lease_deadline(input: &str, skew_seconds: i64) -> Result<Instant, Error> {
+    // A scanner clock running behind the server must not extend the lease past the
+    // server-side deadline; estimate the offset from HTTP Date response headers.
+    let now = OffsetDateTime::now_utc() + time::Duration::seconds(skew_seconds);
+    let remaining = expires_at(input)? - now;
     // Fail closed before the server deadline; never trust a lease longer than v1's 30 minutes.
     let seconds = remaining.as_seconds_f64().min(30.0 * 60.0) - 5.0;
     if seconds <= 0.0 {
         return Err(Error::Terminal);
     }
     Ok(Instant::now() + Duration::from_secs_f64(seconds))
+}
+
+/// Estimate server-minus-local clock offset in seconds from an RFC 7231
+/// IMF-fixdate `Date` header value. Returns `None` for anything unexpected.
+fn http_date_offset(header: &str) -> Option<i64> {
+    let rest = header.split_once(", ").map_or(header, |(_, rest)| rest);
+    let mut parts = rest.split(' ');
+    let day: u8 = parts.next()?.parse().ok()?;
+    let month = match parts.next()? {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i32 = parts.next()?.parse().ok()?;
+    let mut clock = parts.next()?.split(':');
+    let hour: u8 = clock.next()?.parse().ok()?;
+    let minute: u8 = clock.next()?.parse().ok()?;
+    let second: u8 = clock.next()?.parse().ok()?;
+    if parts.next()? != "GMT" || clock.next().is_some() || parts.next().is_some() {
+        return None;
+    }
+    let date =
+        time::Date::from_calendar_date(year, time::Month::try_from(month).ok()?, day).ok()?;
+    let server =
+        time::OffsetDateTime::new_utc(date, time::Time::from_hms(hour, minute, second).ok()?);
+    Some((server - OffsetDateTime::now_utc()).whole_seconds())
 }
 
 impl Api {
@@ -555,6 +608,8 @@ impl Api {
             credential: String::new(),
             queued_imports: false,
             log: log::Log::default(),
+            clock_skew_seconds: std::sync::atomic::AtomicI64::new(0),
+            retry_after_seconds: AtomicU64::new(0),
             client,
         })
     }
@@ -629,6 +684,28 @@ impl Api {
             Error::Retry
         })?;
         let status = response.status();
+        if matches!(status.as_u16(), 408 | 425 | 429 | 500..=599) {
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| {
+                    value.parse::<u64>().ok().or_else(|| {
+                        http_date_offset(value).and_then(|seconds| u64::try_from(seconds).ok())
+                    })
+                })
+                .unwrap_or_default()
+                .min(3600);
+            self.retry_after_seconds
+                .store(retry_after, Ordering::Relaxed);
+        }
+        if let Some(header) = response.headers().get(reqwest::header::DATE)
+            && let Ok(value) = header.to_str()
+            && let Some(offset) = http_date_offset(value)
+        {
+            self.clock_skew_seconds
+                .store(offset, std::sync::atomic::Ordering::Relaxed);
+        }
         if status.is_success() {
             return Ok(response);
         }
@@ -644,6 +721,10 @@ impl Api {
             404 if missing_import => (
                 Error::NotFound,
                 "Queued import no longer exists; remaining import statuses will still be checked.",
+            ),
+            409 if path == "api/otter/v1/passive-status" => (
+                Error::PassiveConflict,
+                "Passive batch ID conflicts with content already received; no scan was started.",
             ),
             404 | 409 | 410 => (
                 Error::Terminal,
@@ -786,7 +867,11 @@ impl Api {
         if response.cancel_requested {
             return Err(Error::Local("cancelled"));
         }
-        lease_deadline(response.lease_expires_at.as_deref().ok_or(Error::Invalid)?)
+        lease_deadline(
+            response.lease_expires_at.as_deref().ok_or(Error::Invalid)?,
+            self.clock_skew_seconds
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
     }
 
     async fn upload(
@@ -817,6 +902,533 @@ impl Api {
             self.decode("POST", "api/asset-imports", response).await?;
         Ok(response.doc)
     }
+}
+
+struct PassiveCapture {
+    cancel: Arc<AtomicBool>,
+    worker: tokio::task::JoinHandle<Result<(), String>>,
+    policy: Arc<RwLock<otserver_otter::passive::PassivePolicy>>,
+    generation: String,
+    local_mac: String,
+    interface: String,
+    attached_ranges: Vec<String>,
+    expiry_local_ms: Arc<AtomicI64>,
+}
+
+struct PendingPassiveBatch {
+    frozen: otserver_otter::passive::FrozenBatch,
+    body: Value,
+}
+
+struct PassiveSession {
+    capture: Option<PassiveCapture>,
+    accumulator: Arc<Mutex<otserver_otter::passive::Accumulator>>,
+    clock: Arc<Mutex<PassiveClock>>,
+    pending: Option<PendingPassiveBatch>,
+    next_attempt: Option<Instant>,
+    retry_count: u8,
+    policy: Option<otserver_otter::passive::PassivePolicy>,
+    window_from: Option<String>,
+    window_started: Option<Instant>,
+    status: &'static str,
+}
+
+impl Drop for PassiveSession {
+    fn drop(&mut self) {
+        if let Some(capture) = self.capture.as_ref() {
+            capture.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+struct PassiveClock {
+    last: Option<OffsetDateTime>,
+    offset: time::Duration,
+}
+
+impl PassiveClock {
+    fn now(&mut self) -> OffsetDateTime {
+        let local = OffsetDateTime::now_utc();
+        let mut current = local + self.offset;
+        if let Some(last) = self.last {
+            if current < last {
+                self.offset += last - current;
+                current = last;
+            } else if local >= last {
+                self.offset = time::Duration::ZERO;
+            }
+            if current <= last {
+                current = last + time::Duration::nanoseconds(1);
+            }
+        }
+        self.last = Some(current);
+        current
+    }
+
+    fn now_string(&mut self) -> String {
+        self.now()
+            .format(&Rfc3339)
+            .expect("RFC 3339 formatting is infallible")
+    }
+}
+
+impl Default for PassiveSession {
+    fn default() -> Self {
+        Self {
+            capture: None,
+            accumulator: Arc::new(Mutex::new(otserver_otter::passive::Accumulator::default())),
+            clock: Arc::new(Mutex::new(PassiveClock {
+                last: None,
+                offset: time::Duration::ZERO,
+            })),
+            pending: None,
+            next_attempt: None,
+            retry_count: 0,
+            policy: None,
+            window_from: None,
+            window_started: None,
+            status: "disabled",
+        }
+    }
+}
+
+impl PassiveSession {
+    fn decorate_report(&self, report: &mut ScannerReport) {
+        report.passive_status = Some(self.status);
+        report.passive_dropped = Some(
+            self.accumulator
+                .lock()
+                .map(|state| state.dropped())
+                .unwrap_or_default(),
+        );
+    }
+
+    async fn stop_capture(&mut self, log: &log::Log) -> Result<(), String> {
+        let Some(capture) = self.capture.take() else {
+            return Ok(());
+        };
+        capture.cancel.store(true, Ordering::Relaxed);
+        match capture.worker.await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => {
+                log.warn(&format!("Passive capture stopped: {error}"));
+                Err(error)
+            }
+            Err(error) => {
+                log.warn(&format!(
+                    "Passive capture task stopped unexpectedly: {error}"
+                ));
+                Err("Passive capture task stopped unexpectedly.".into())
+            }
+        }
+    }
+
+    async fn discard(&mut self, log: &log::Log, status: &'static str) {
+        let _ = self.stop_capture(log).await;
+        if let Ok(mut state) = self.accumulator.lock() {
+            state.discard_window();
+        }
+        self.pending = None;
+        self.next_attempt = None;
+        self.retry_count = 0;
+        self.policy = None;
+        self.window_from = None;
+        self.window_started = None;
+        self.status = status;
+    }
+
+    fn local_adapter(
+        policy: &otserver_otter::passive::PassivePolicy,
+    ) -> Result<(String, Vec<String>, String), String> {
+        let interfaces = otserver_otter::profinet::interfaces()?;
+        let selected = crate::selected_interface(&policy.interface, &interfaces)
+            .ok_or_else(|| "The passive capture interface is unavailable.".to_owned())?;
+        let local_mac = otserver_otter::profinet::interface_mac(selected)
+            .and_then(|mac| otserver_otter::contract::normalize_mac(&mac))
+            .ok_or_else(|| "The passive capture interface has no usable adapter MAC.".to_owned())?;
+        let expected = policy
+            .adapter_mac
+            .as_deref()
+            .and_then(otserver_otter::contract::normalize_mac)
+            .ok_or_else(|| "The passive policy has no adapter identity.".to_owned())?;
+        if expected != local_mac {
+            return Err("The passive capture adapter identity changed.".into());
+        }
+        let prefixes = otserver_otter::profinet::interface_ipv4_prefixes(&selected.name)?;
+        Ok((selected.name.clone(), prefixes, local_mac))
+    }
+
+    fn spawn_capture(
+        policy: otserver_otter::passive::PassivePolicy,
+        interface: String,
+        attached_ranges: Vec<String>,
+        local_mac: String,
+        skew_seconds: i64,
+        accumulator: Arc<Mutex<otserver_otter::passive::Accumulator>>,
+        clock: Arc<Mutex<PassiveClock>>,
+    ) -> Result<PassiveCapture, String> {
+        let expiry_server_ms = expires_at(&policy.expires_at)
+            .map_err(|_| "The passive policy expiry is invalid.")?
+            .unix_timestamp_nanos()
+            / 1_000_000;
+        let expiry_local_ms = i64::try_from(expiry_server_ms)
+            .unwrap_or(i64::MAX)
+            .saturating_sub(skew_seconds.saturating_mul(1000));
+        if expiry_local_ms <= unix_millis() {
+            return Err("The passive policy has expired.".into());
+        }
+        let policy = Arc::new(RwLock::new(policy.clone()));
+        let generation = policy
+            .read()
+            .map_err(|_| "Passive policy lock was poisoned.")?
+            .generation
+            .clone();
+        let expiry_local_ms = Arc::new(AtomicI64::new(expiry_local_ms));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let worker_policy = Arc::clone(&policy);
+        let worker_expiry = Arc::clone(&expiry_local_ms);
+        let worker_local_mac = local_mac.clone();
+        let capture_interface = interface.clone();
+        let capture_ranges = attached_ranges.clone();
+        let worker = tokio::task::spawn_blocking(move || {
+            while !worker_cancel.load(Ordering::Relaxed) {
+                let remaining_ms = worker_expiry.load(Ordering::Relaxed) - unix_millis();
+                if remaining_ms <= 0 {
+                    break;
+                }
+                let active_policy = worker_policy
+                    .read()
+                    .map_err(|_| "Passive policy lock was poisoned.")?
+                    .clone();
+                let wait = Duration::from_millis(
+                    u64::try_from(remaining_ms.clamp(1, 30_000)).unwrap_or(1),
+                );
+                let result = otserver_otter::lldp::capture_passive(
+                    &interface,
+                    wait,
+                    &worker_cancel,
+                    |frame| {
+                        if worker_cancel.load(Ordering::Relaxed)
+                            || unix_millis() >= worker_expiry.load(Ordering::Relaxed)
+                        {
+                            return;
+                        }
+                        let Ok(mut clock) = clock.lock() else {
+                            return;
+                        };
+                        let observed_at = clock.now_string();
+                        drop(clock);
+                        if let Some(observation) = otserver_otter::passive::parse_frame_at(
+                            frame,
+                            &active_policy,
+                            &worker_local_mac,
+                            &attached_ranges,
+                            &observed_at,
+                        ) && let Ok(mut accumulator) = accumulator.lock()
+                        {
+                            accumulator.observe(observation);
+                        }
+                    },
+                );
+                result?;
+            }
+            Ok(())
+        });
+        Ok(PassiveCapture {
+            cancel,
+            worker,
+            policy,
+            generation,
+            local_mac,
+            interface: capture_interface,
+            attached_ranges: capture_ranges,
+            expiry_local_ms,
+        })
+    }
+
+    async fn authorize(
+        &mut self,
+        api: &Api,
+        store: &store::Store,
+        policy: otserver_otter::passive::PassivePolicy,
+    ) -> Result<(), String> {
+        let server_now = OffsetDateTime::now_utc()
+            + time::Duration::seconds(api.clock_skew_seconds.load(Ordering::Relaxed));
+        if let Err(error) = policy.validate_at(server_now) {
+            self.discard(&store.log, "policyRejected").await;
+            return Err(format!("The passive policy was rejected: {error}."));
+        }
+        let (interface, prefixes, local_mac) = match Self::local_adapter(&policy) {
+            Ok(adapter) => adapter,
+            Err(error) => {
+                self.discard(&store.log, "adapterUnavailable").await;
+                return Err(error);
+            }
+        };
+        let expiry = expires_at(&policy.expires_at)
+            .map_err(|_| "The passive policy expiry is invalid.")?
+            .unix_timestamp_nanos()
+            / 1_000_000;
+        let expiry_local_ms = i64::try_from(expiry).unwrap_or(i64::MAX).saturating_sub(
+            api.clock_skew_seconds
+                .load(Ordering::Relaxed)
+                .saturating_mul(1000),
+        );
+        if expiry_local_ms <= unix_millis() {
+            self.discard(&store.log, "policyRejected").await;
+            return Err("The passive policy expired before capture could start.".into());
+        }
+
+        let same_generation = self
+            .capture
+            .as_ref()
+            .is_some_and(|capture| capture.generation == policy.generation);
+        if self.policy.as_ref().is_some_and(|current| {
+            current.generation != policy.generation || current.interface != policy.interface
+        }) {
+            self.discard(&store.log, "policyRejected").await;
+        }
+        self.policy = Some(policy.clone());
+        let adapter_changed = same_generation
+            && self
+                .capture
+                .as_ref()
+                .is_some_and(|capture| capture.local_mac != local_mac);
+        if adapter_changed {
+            self.discard(&store.log, "adapterUnavailable").await;
+            return Err("The passive capture adapter identity changed.".into());
+        }
+        let listener_changed = same_generation
+            && self.capture.as_ref().is_some_and(|capture| {
+                capture.interface != interface || capture.attached_ranges != prefixes
+            });
+        let worker_running = if same_generation
+            && !listener_changed
+            && let Some(capture) = self.capture.as_mut()
+        {
+            capture
+                .expiry_local_ms
+                .store(expiry_local_ms, Ordering::Relaxed);
+            *capture
+                .policy
+                .write()
+                .map_err(|_| "Passive policy lock was poisoned.")? = policy.clone();
+            !capture.worker.is_finished()
+        } else {
+            false
+        };
+        if worker_running {
+            self.status = if self
+                .accumulator
+                .lock()
+                .is_ok_and(|state| state.dropped() > 0)
+            {
+                "partial"
+            } else {
+                "listening"
+            };
+            return Ok(());
+        }
+        if same_generation
+            && let Err(error) = self.stop_capture(&store.log).await
+            && !listener_changed
+        {
+            self.status = "captureUnavailable";
+            return Err(error);
+        }
+        let generation = policy.generation.clone();
+        self.capture = Some(
+            Self::spawn_capture(
+                policy.clone(),
+                interface,
+                prefixes,
+                local_mac,
+                api.clock_skew_seconds.load(Ordering::Relaxed),
+                Arc::clone(&self.accumulator),
+                Arc::clone(&self.clock),
+            )
+            .inspect_err(|_| self.status = "captureUnavailable")?,
+        );
+        self.policy = Some(policy);
+        self.window_from = Some(
+            self.clock
+                .lock()
+                .map_err(|_| "Passive clock lock was poisoned.")?
+                .now_string(),
+        );
+        self.window_started = Some(Instant::now());
+        self.status = if self
+            .accumulator
+            .lock()
+            .is_ok_and(|state| state.dropped() > 0)
+        {
+            "partial"
+        } else {
+            "listening"
+        };
+        debug_assert_eq!(
+            self.capture
+                .as_ref()
+                .map(|capture| capture.generation.as_str()),
+            Some(generation.as_str())
+        );
+        Ok(())
+    }
+
+    fn freeze(&mut self) -> Result<bool, Error> {
+        let Some(policy) = self.policy.as_ref() else {
+            return Ok(false);
+        };
+        let from = self.window_from.as_deref().ok_or(Error::Invalid)?;
+        let to = self.clock.lock().map_err(|_| Error::Invalid)?.now_string();
+        let frozen = self
+            .accumulator
+            .lock()
+            .map_err(|_| Error::Invalid)?
+            .freeze(policy, from, &to);
+        self.window_from = Some(to);
+        self.window_started = Some(Instant::now());
+        let Some(frozen) = frozen else {
+            return Ok(false);
+        };
+        let body = serde_json::to_value(&frozen.batch).map_err(|_| Error::Invalid)?;
+        self.pending = Some(PendingPassiveBatch { frozen, body });
+        self.next_attempt = Some(Instant::now());
+        self.retry_count = 0;
+        Ok(true)
+    }
+
+    fn schedule_retry(&mut self, api: &Api) {
+        let Some(pending) = &self.pending else {
+            return;
+        };
+        let exponent = u32::from(self.retry_count.min(5));
+        let base = (30_u64.saturating_mul(1_u64 << exponent)).min(600);
+        let jitter = pending
+            .frozen
+            .batch
+            .batch_id
+            .bytes()
+            .fold(0_u64, |sum, byte| sum.wrapping_add(u64::from(byte)))
+            % 16;
+        let server = api.retry_after_seconds.swap(0, Ordering::Relaxed);
+        let delay = server.max(base + jitter).min(3600);
+        self.retry_count = self.retry_count.saturating_add(1);
+        self.next_attempt = Some(Instant::now() + Duration::from_secs(delay));
+    }
+
+    async fn send_pending(&mut self, api: &Api) -> Result<(), Error> {
+        let pending = self.pending.as_ref().ok_or(Error::Invalid)?;
+        let _: Value = api
+            .post("api/otter/v1/passive-status", pending.body.clone())
+            .await?;
+        let pending = self.pending.take().ok_or(Error::Invalid)?;
+        self.accumulator
+            .lock()
+            .map_err(|_| Error::Invalid)?
+            .acknowledge(pending.frozen);
+        self.next_attempt = None;
+        self.retry_count = 0;
+        Ok(())
+    }
+
+    fn stale_pending(&self, api: &Api) -> bool {
+        self.pending.as_ref().is_some_and(|pending| {
+            expires_at(&pending.frozen.batch.to)
+                .ok()
+                .is_some_and(|end| {
+                    let now = OffsetDateTime::now_utc()
+                        + time::Duration::seconds(api.clock_skew_seconds.load(Ordering::Relaxed));
+                    now - end > time::Duration::hours(27)
+                })
+        })
+    }
+
+    async fn idle(
+        &mut self,
+        api: &Api,
+        store: &store::Store,
+        policy: Option<otserver_otter::passive::PassivePolicy>,
+    ) -> Result<(), Error> {
+        let Some(policy) = policy else {
+            self.discard(&store.log, "disabled").await;
+            return Ok(());
+        };
+        if let Err(reason) = self.authorize(api, store, policy).await {
+            store.log.warn(&format!(
+                "{reason} Passive listening is stopped until a fresh idle policy is received."
+            ));
+            return Ok(());
+        }
+        if self.stale_pending(api) {
+            store.log.warn("A passive status batch exceeded the retry horizon; it and its pending window were discarded.");
+            if let Ok(mut state) = self.accumulator.lock() {
+                state.discard_window();
+            }
+            self.pending = None;
+            self.next_attempt = None;
+            self.window_from = Some(self.clock.lock().map_err(|_| Error::Invalid)?.now_string());
+            self.window_started = Some(Instant::now());
+        }
+        let interval = Duration::from_secs(
+            u64::from(self.policy.as_ref().ok_or(Error::Invalid)?.interval_minutes) * 60,
+        );
+        if self.pending.is_none()
+            && self
+                .window_started
+                .is_some_and(|started| started.elapsed() >= interval)
+        {
+            self.freeze()?;
+        }
+        if self.pending.is_some() && self.next_attempt.is_some_and(|next| Instant::now() >= next) {
+            match self.send_pending(api).await {
+                Ok(()) => {}
+                Err(Error::Retry) => self.schedule_retry(api),
+                Err(Error::Auth) => {
+                    self.discard(&store.log, "policyRejected").await;
+                    return Err(Error::Auth);
+                }
+                Err(error) => {
+                    store
+                        .log
+                        .warn(&format!("Passive status was rejected; pending observations were discarded ({error:?})."));
+                    self.discard(&store.log, "policyRejected").await;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn stop_and_flush(&mut self, api: &Api) -> Result<(), Error> {
+        if self.capture.is_some() {
+            let _ = self.stop_capture(&api.log).await;
+        }
+        loop {
+            if self.pending.is_none() && !self.freeze()? {
+                return Ok(());
+            }
+            match self.send_pending(api).await {
+                Ok(()) => continue,
+                Err(Error::Retry) => {
+                    self.schedule_retry(api);
+                    let wait = self
+                        .next_attempt
+                        .take()
+                        .map(|next| next.saturating_duration_since(Instant::now()))
+                        .unwrap_or_default();
+                    tokio::time::sleep(wait).await;
+                }
+                Err(error) => {
+                    return Err(error);
+                }
+            }
+        }
+    }
+}
+
+fn unix_millis() -> i64 {
+    i64::try_from(OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000).unwrap_or(i64::MAX)
 }
 
 fn import_metadata(id: &str, queued: bool) -> Value {
@@ -863,6 +1475,9 @@ fn mapped_config(
         "targets",
         "interface",
         "sourceMac",
+        "passiveEnabled",
+        "reportMinutes",
+        "passiveIdle",
         "serverUrl",
         "site",
         "noProtocols",
@@ -921,8 +1536,14 @@ fn mapped_config(
             "The managed scan controller URL does not match --server-url. Use the same scheme, host, port, and base path as OTSERVER_PUBLIC_URL.",
         ));
     }
+    let mut scan_configuration = assignment.configuration.clone();
+    if let Some(configuration) = scan_configuration.as_object_mut() {
+        for key in ["passiveEnabled", "passiveIdle", "reportMinutes"] {
+            configuration.remove(key);
+        }
+    }
     let mut config: ScannerConfig =
-        serde_json::from_value(assignment.configuration.clone()).map_err(|_| Error::Local("Managed scan configuration has invalid option types. Targets and AMS NetIDs must be text, protocol toggles booleans, and ports integers."))?;
+        serde_json::from_value(scan_configuration).map_err(|_| Error::Local("Managed scan configuration has invalid option types. Targets and AMS NetIDs must be text, protocol toggles booleans, and ports integers."))?;
     if config.interface.as_ref().is_some_and(|value| {
         value.trim().is_empty() || value.len() > 256 || value.chars().any(char::is_control)
     }) || config.name.as_ref().is_some_and(|value| {
@@ -1183,6 +1804,9 @@ async fn leased<T>(
         }
         tokio::select! {
             biased;
+            // Prefer a completed result: the server enforces its own lease on
+            // acceptance, so a ready upload must never be discarded as Terminal.
+            result = &mut future => return result,
             () = tokio::time::sleep_until(deadline) => return Err(Error::Terminal),
             _ = tick.tick() => {
                 match tokio::time::timeout_at(deadline, api.heartbeat(id, progress)).await {
@@ -1192,7 +1816,6 @@ async fn leased<T>(
                     Err(_) => return Err(Error::Terminal),
                 }
             }
-            result = &mut future => return if Instant::now() < deadline { result } else { Err(Error::Terminal) },
         }
     }
 }
@@ -1230,9 +1853,14 @@ async fn execute(
     api: &Api,
     store: &store::Store,
     state: &mut State,
+    passive: &mut PassiveSession,
     assignment: Assignment,
 ) -> Result<(), Error> {
-    let deadline = lease_deadline(&assignment.lease_expires_at)?;
+    let deadline = lease_deadline(
+        &assignment.lease_expires_at,
+        api.clock_skew_seconds
+            .load(std::sync::atomic::Ordering::Relaxed),
+    )?;
     let id = &assignment.id;
     if !valid_id(id) {
         return Err(Error::Invalid);
@@ -1286,13 +1914,75 @@ async fn execute(
                 return finish(api, store, state, "failed", Some(&error.to_string())).await;
             }
         };
+        let flushed =
+            if passive.capture.is_some() || passive.pending.is_some() || passive.policy.is_some() {
+                leased(api, id, deadline, 0, passive.stop_and_flush(api)).await
+            } else {
+                passive.stop_and_flush(api).await
+            };
+        match flushed {
+            Ok(()) => {}
+            Err(
+                error @ (Error::Retry | Error::Terminal | Error::Auth | Error::Local("cancelled")),
+            ) => {
+                passive.discard(&api.log, "policyRejected").await;
+                return Err(error);
+            }
+            Err(error) => {
+                passive.discard(&api.log, "policyRejected").await;
+                return finish(
+                    api,
+                    store,
+                    state,
+                    "failed",
+                    Some(&format!(
+                        "Passive observations were rejected before the managed scan could start: {error}"
+                    )),
+                )
+                .await;
+            }
+        }
         state.assignment.as_mut().ok_or(Error::Invalid)?.phase = Phase::Scanning;
         save(store, state)?;
-        let start: Value = api
+        let start: Value = match api
             .post(&format!("api/otter/v1/runs/{id}/start"), json!({}))
-            .await?;
+            .await
+        {
+            Ok(start) => start,
+            Err(Error::Retry) => {
+                // No probe was sent, so reverting to Assigned lets the next poll
+                // retry the start instead of mislabeling the run as interrupted.
+                state.assignment.as_mut().ok_or(Error::Invalid)?.phase = Phase::Assigned;
+                save(store, state)?;
+                return Err(Error::Retry);
+            }
+            // The server says the run is gone or we may not act; finishing would
+            // hit the same rejection, so propagate for the poll loop to handle.
+            Err(error @ (Error::Terminal | Error::Auth | Error::Forbidden)) => {
+                return Err(error);
+            }
+            Err(error) => {
+                return finish(
+                    api,
+                    store,
+                    state,
+                    "failed",
+                    Some(&format!(
+                        "The controller could not start the managed run: {error}"
+                    )),
+                )
+                .await;
+            }
+        };
         if start["status"] != "running" {
-            return Err(Error::Terminal);
+            return finish(
+                api,
+                store,
+                state,
+                "failed",
+                Some("The controller did not report the managed run as running after it was started."),
+            )
+            .await;
         }
         let cancelled = Arc::new(AtomicBool::new(false));
         let logger = log::ScanLog {
@@ -1423,7 +2113,7 @@ async fn imports(api: &Api, store: &store::Store, state: &mut State) -> Result<(
             // One bounded queued retry using the known ID; never re-upload a terminal run.
             state.pending_imports[index].retries = 1;
             save(store, state)?;
-            let response: crate::CreateImportResponse = api
+            let retried: crate::CreateImportResponse = match api
                 .post(
                     &format!(
                         "api/asset-imports/{}/retry",
@@ -1431,8 +2121,19 @@ async fn imports(api: &Api, store: &store::Store, state: &mut State) -> Result<(
                     ),
                     json!({}),
                 )
-                .await?;
-            document = response.doc;
+                .await
+            {
+                Ok(retried) => retried,
+                Err(Error::Retry) => {
+                    // The retry was not confirmed delivered; restore the budget so the
+                    // next poll requests it again instead of silently losing the retry.
+                    state.pending_imports[index].retries = 0;
+                    save(store, state)?;
+                    return Err(Error::Retry);
+                }
+                Err(error) => return Err(error),
+            };
+            document = retried.doc;
         }
         if !matches!(
             document.status.as_str(),
@@ -1776,7 +2477,17 @@ pub(super) fn is_update_helper_executable() -> bool {
 }
 
 async fn run_inner(args: ControllerArgs) -> Result<(), Error> {
-    let (store, state, api) = initialize(&args, None).await?;
+    let store = store::Store::open(args.state_dir.clone())?;
+    // Confirm a pending update before any initialize work: an unrelated startup
+    // error must not let the helper time out and roll back a healthy new binary.
+    confirm_local_update(&store)?;
+    let (state, api) = initialize_in_store(&args, None, &store)
+        .await
+        .inspect_err(|error| {
+            store
+                .log
+                .error(&format!("Controller initialization failed: {error}"))
+        })?;
     let log = store.log.clone();
     run_initialized(args, store, state, api)
         .await
@@ -1814,11 +2525,13 @@ async fn run_initialized(
     confirm_local_update(&store)?;
     eprintln!("Polling controller.");
     let settings = state.settings.clone();
+    let mut passive = PassiveSession::default();
     loop {
         let delay = poll_once(
             &mut api,
             &store,
             &mut state,
+            &mut passive,
             settings.poll_seconds,
             settings.file_credentials,
         )
@@ -1921,9 +2634,6 @@ async fn initialize_in_store(
         if !valid_id(&enrollment.scanner.id) || !valid_id(&enrollment.scanner.site) {
             return Err(Error::Invalid);
         }
-        if taking_over {
-            store.clear_update_state()?;
-        }
         state.server_url = api.base.to_string();
         state.scanner = Some(enrollment.scanner);
         state.assignment = None;
@@ -1934,6 +2644,11 @@ async fn initialize_in_store(
             &enrollment.credential,
             settings.file_credentials,
         )?;
+        if taking_over {
+            // Replace the update record only once the new credential is durable;
+            // a persist failure must not destroy the pending update's rollback state.
+            store.clear_update_state()?;
+        }
         api.credential = enrollment.credential.credential;
         eprintln!("Scanner enrolled.");
     } else {
@@ -1988,6 +2703,7 @@ async fn poll_once(
     api: &mut Api,
     store: &store::Store,
     state: &mut State,
+    passive: &mut PassiveSession,
     poll_seconds: u64,
     file_credentials: bool,
 ) -> Result<Duration, Error> {
@@ -2017,11 +2733,13 @@ async fn poll_once(
             store.persist_credential(state, &rotated, file_credentials)?;
             api.credential = rotated.credential;
         }
-        let report = scanner_report()?;
+        let mut report = scanner_report()?;
+        passive.decorate_report(&mut report);
         let poll: Poll = api.post("api/otter/v1/poll", json!(report)).await?;
         match poll {
             Poll::Idle {
                 retry_after_seconds,
+                passive: policy,
             } => {
                 if let Some(run) = &mut state.assignment {
                     run.phase = Phase::Terminal;
@@ -2044,14 +2762,26 @@ async fn poll_once(
                 if update_state_changed {
                     store.save_update_state(&update_state)?;
                 }
+                passive.idle(api, store, policy).await?;
                 imports(api, store, state).await?;
                 Ok(retry_after_seconds.clamp(poll_seconds, 300))
             }
             Poll::Cancel { run_id } => {
+                passive.discard(&store.log, "disabled").await;
                 if !valid_id(&run_id) {
                     return Err(Error::Invalid);
                 }
-                if state.assignment.as_ref().is_none_or(|r| r.id != run_id) {
+                if let Some(existing) = state.assignment.as_ref() {
+                    if existing.id != run_id {
+                        // A cancel for a different run must not overwrite the local
+                        // record and strand its export; keep the assignment and note it.
+                        store.log.warn(&format!(
+                            "Ignoring a cancellation for run {run_id} while run {} is active locally.",
+                            existing.id
+                        ));
+                        return Ok(poll_seconds);
+                    }
+                } else {
                     state.assignment = Some(RunState {
                         id: run_id,
                         phase: Phase::Finishing,
@@ -2066,8 +2796,9 @@ async fn poll_once(
             }
             Poll::Run { run } => {
                 let id = run.id.clone();
-                match execute(api, store, state, run).await {
+                match execute(api, store, state, passive, run).await {
                     Err(Error::Local("cancelled")) => {
+                        passive.discard(&store.log, "disabled").await;
                         finish(api, store, state, "cancelled", None).await?
                     }
                     Err(Error::Invalid)
@@ -2087,6 +2818,7 @@ async fn poll_once(
                 Ok(poll_seconds)
             }
             Poll::Update { update } => {
+                passive.discard(&store.log, "disabled").await;
                 handle_update(api, store, update).await?;
                 Ok(poll_seconds)
             }
@@ -2095,7 +2827,9 @@ async fn poll_once(
     .await;
     match result {
         Ok(seconds) => Ok(Duration::from_secs(seconds)),
-        Err(error @ (Error::Retry | Error::InterfacesUnavailable)) => {
+        Err(error @ (Error::Retry | Error::InterfacesUnavailable | Error::Invalid)) => {
+            // A malformed response (e.g., a proxy answering 200 with HTML) must
+            // not kill the controller; log and keep polling with backoff.
             eprintln!("{error}");
             store.log.warn(&error.to_string());
             Ok(Duration::from_secs(300))
