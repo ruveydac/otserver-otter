@@ -5,6 +5,7 @@ pub mod contract;
 pub mod discovery;
 pub mod lldp;
 pub(crate) mod neighbor_cache;
+pub mod passive;
 pub mod profinet;
 pub(crate) mod profinet_database;
 pub mod protocols;

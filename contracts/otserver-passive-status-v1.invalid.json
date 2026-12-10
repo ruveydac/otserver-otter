@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "batchId": "not-a-uuid",
+  "configurationId": "profile-01",
+  "generation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "interface": "eth1",
+  "from": "2026-12-10T09:00:00Z",
+  "to": "2026-12-10T10:00:00Z",
+  "senders": [
+    {
+      "mac": "01:00:00:00:00:21",
+      "segment": "vlan:4095",
+      "seenAt": "2026-12-10T09:58:12Z",
+      "protocols": ["arp"]
+    }
+  ]
+}

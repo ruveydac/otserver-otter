@@ -136,8 +136,86 @@ const ARP_FILTER: [BpfInsn; 4] = [
     },
 ];
 
-// Limit passive capture to multicast traffic; callbacks retain only valid LLDP and CDP frames.
-const PASSIVE_FILTER: [BpfInsn; 5] = [
+// Keep link advertisements, ARP claims and DCP replies without capturing all IPv4 traffic.
+const PASSIVE_FILTER: [BpfInsn; 18] = [
+    BpfInsn {
+        code: 0x28,
+        jt: 0,
+        jf: 0,
+        k: 12,
+    },
+    BpfInsn {
+        code: 0x15,
+        jt: 15,
+        jf: 0,
+        k: 0x0806,
+    },
+    BpfInsn {
+        code: 0x15,
+        jt: 14,
+        jf: 0,
+        k: 0x8892,
+    },
+    BpfInsn {
+        code: 0x15,
+        jt: 1,
+        jf: 0,
+        k: 0x8100,
+    },
+    BpfInsn {
+        code: 0x15,
+        jt: 0,
+        jf: 0,
+        k: 0x88a8,
+    },
+    BpfInsn {
+        code: 0x28,
+        jt: 0,
+        jf: 0,
+        k: 16,
+    },
+    BpfInsn {
+        code: 0x15,
+        jt: 10,
+        jf: 0,
+        k: 0x0806,
+    },
+    BpfInsn {
+        code: 0x15,
+        jt: 9,
+        jf: 0,
+        k: 0x8892,
+    },
+    BpfInsn {
+        code: 0x15,
+        jt: 1,
+        jf: 0,
+        k: 0x8100,
+    },
+    BpfInsn {
+        code: 0x15,
+        jt: 0,
+        jf: 0,
+        k: 0x88a8,
+    },
+    BpfInsn {
+        code: 0x28,
+        jt: 0,
+        jf: 0,
+        k: 20,
+    },
+    BpfInsn {
+        code: 0x15,
+        jt: 5,
+        jf: 0,
+        k: 0x0806,
+    },
+    BpfInsn {
+        code: 0x15,
+        jt: 4,
+        jf: 0,
+        k: 0x8892,
+    },
     BpfInsn {
         code: 0x30,
         jt: 0,
@@ -152,21 +230,21 @@ const PASSIVE_FILTER: [BpfInsn; 5] = [
     },
     BpfInsn {
         code: 0x15,
-        jt: 0,
-        jf: 1,
+        jt: 1,
+        jf: 0,
         k: 1,
     },
     BpfInsn {
         code: 0x06,
         jt: 0,
         jf: 0,
-        k: u32::MAX,
+        k: 0,
     },
     BpfInsn {
         code: 0x06,
         jt: 0,
         jf: 0,
-        k: 0,
+        k: u32::MAX,
     },
 ];
 

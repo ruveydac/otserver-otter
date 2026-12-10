@@ -254,21 +254,17 @@ fn med_field(subtype: u8) -> Option<(&'static str, &'static str)> {
 }
 
 #[cfg(windows)]
-pub(crate) fn capture_passive(
+pub fn capture_passive(
     interface: &str,
     wait: Duration,
     cancelled: &AtomicBool,
     mut on_frame: impl FnMut(&[u8]),
 ) -> Result<(), String> {
-    let selected = crate::profinet::windows_scan_interface(interface)?;
-    crate::profinet::npcap::capture_passive(&selected.name, wait, cancelled, |frame| {
-        on_frame(frame);
-        Ok(())
-    })
+    crate::profinet::capture_passive(interface, wait, cancelled, |frame| on_frame(frame))
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn capture_passive(
+pub fn capture_passive(
     interface: &str,
     wait: Duration,
     cancelled: &AtomicBool,
@@ -371,7 +367,7 @@ pub(crate) fn capture_passive(
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-pub(crate) fn capture_passive(
+pub fn capture_passive(
     _: &str,
     _: Duration,
     _: &AtomicBool,
