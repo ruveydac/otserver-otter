@@ -108,6 +108,7 @@
             "https",
             "iec61850",
             "lldp",
+            "modbus-tcp",
             "netbios",
             "niagara-fox",
             "omron-fins",
@@ -115,6 +116,7 @@
             "os-fingerprint",
             "profinet-dcp",
             "s7",
+            "self-report",
             "snmp",
             "unknown"
           ]

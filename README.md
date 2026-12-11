@@ -4,7 +4,7 @@
 
 ### Read-only OT discovery for the [OTserver inventory](https://github.com/ruveydac/OTserver)
 
-Native ARP · PROFINET DCP · S7 · EtherNet/IP · BACnet · FINS · Beckhoff ADS · Fox · DNP3 · IEC 61850 · NetBIOS · SMB · RPC · HTTP/HTTPS · OPC UA · SNMP · LLDP · CDP
+Native ARP · PROFINET DCP · S7 · EtherNet/IP · BACnet · FINS · Beckhoff ADS · Fox · DNP3 · IEC 61850 · Modbus TCP · NetBIOS · SMB · RPC · HTTP/HTTPS · OPC UA · SNMP · LLDP · CDP
 
 [![Website](https://img.shields.io/badge/otserver.org-111111?logo=firefoxbrowser&logoColor=white)](https://otserver.org)
 [![codecov](https://codecov.io/gh/ruveydac/OTserver-otter/graph/badge.svg)](https://codecov.io/gh/ruveydac/OTserver-otter)
@@ -27,7 +27,7 @@ managed scanner.
 ## What it discovers
 
 Otter uses ARP, PROFINET, S7, EtherNet/IP, BACnet, Omron FINS, Beckhoff ADS, Niagara Fox, DNP3,
-IEC 61850, NetBIOS, SMB, RPC, HTTP/HTTPS, OPC UA, SNMP, LLDP, and CDP to collect identity and network
+IEC 61850, Modbus TCP, NetBIOS, SMB, RPC, HTTP/HTTPS, OPC UA, SNMP, LLDP, and CDP to collect identity and network
 evidence.
 
 Discovery uses fixed, read-only requests. Otter does not change device configuration, run exploits,

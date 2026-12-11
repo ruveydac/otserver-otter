@@ -420,6 +420,96 @@ async def run_dnp3() -> None:
         await server.serve_forever()
 
 
+MODBUS_PORT = 502
+MODBUS_BASIC_OBJECTS = [
+    (0x00, b"OTserver Lab"),
+    (0x01, b"OT-LAB-MB-100"),
+    (0x02, b"1.2.3"),
+]
+MODBUS_REGULAR_OBJECTS = [
+    *MODBUS_BASIC_OBJECTS,
+    (0x03, b"https://otserver.org"),
+    (0x04, b"OT-LAB Modbus PLC"),
+    (0x05, b"MB-100-TCP"),
+    (0x06, b"Pump Station 1"),
+]
+MODBUS_EXTENDED_OBJECTS = [
+    (0x80, b"MB-LAB-0001"),
+]
+
+
+def _encode_modbus_objects(objects: list[tuple[int, bytes]]) -> bytes:
+    encoded = bytearray()
+    for obj_id, value in objects:
+        encoded.append(obj_id)
+        encoded.append(len(value))
+        encoded.extend(value)
+    return bytes(encoded)
+
+
+def modbus_pdu_response(pdu: bytes) -> bytes:
+    if not pdu:
+        raise ValueError("empty Modbus PDU")
+    fc = pdu[0]
+    if fc == 0x11 and len(pdu) == 1:
+        info = b"OT-LAB Modbus PLC"
+        payload = bytes([0x01, 0xFF]) + info
+        return bytes([0x11, len(payload)]) + payload
+    if fc == 0x2B and len(pdu) == 4 and pdu[1] == 0x0E:
+        read_code = pdu[2]
+        start_id = pdu[3]
+        if read_code == 0x01:
+            objects = [obj for obj in MODBUS_BASIC_OBJECTS if obj[0] >= start_id]
+        elif read_code == 0x02:
+            objects = [obj for obj in MODBUS_REGULAR_OBJECTS if obj[0] >= start_id]
+        elif read_code == 0x03:
+            objects = [obj for obj in MODBUS_EXTENDED_OBJECTS if obj[0] >= start_id]
+            if not objects and start_id < 0x80:
+                objects = [*MODBUS_REGULAR_OBJECTS, *MODBUS_EXTENDED_OBJECTS]
+        else:
+            return bytes([fc | 0x80, 0x03])
+        if not objects:
+            return bytes([fc | 0x80, 0x02])
+        return (
+            bytes([0x2B, 0x0E, read_code, 0x03, 0x00, 0x00, len(objects)])
+            + _encode_modbus_objects(objects)
+        )
+    return bytes([fc | 0x80, 0x01])
+
+
+async def read_mbap_frame(reader: asyncio.StreamReader) -> tuple[int, int, bytes]:
+    header = await reader.readexactly(7)
+    tx_id, proto_id, length, unit_id = struct.unpack(">HHHB", header)
+    if proto_id != 0 or length < 2 or length > 254:
+        raise ValueError("invalid MBAP header")
+    pdu = await reader.readexactly(length - 1)
+    return tx_id, unit_id, pdu
+
+
+async def handle_modbus(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    try:
+        while True:
+            tx_id, unit_id, pdu = await read_mbap_frame(reader)
+            response_pdu = modbus_pdu_response(pdu)
+            mbap = struct.pack(">HHHB", tx_id, 0, len(response_pdu) + 1, unit_id)
+            writer.write(mbap + response_pdu)
+            await writer.drain()
+    except (asyncio.IncompleteReadError, ConnectionError, ValueError):
+        pass
+    finally:
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except ConnectionError:
+            pass
+
+
+async def run_modbus() -> None:
+    server = await asyncio.start_server(handle_modbus, "0.0.0.0", MODBUS_PORT)
+    async with server:
+        await server.serve_forever()
+
+
 def self_test() -> None:
     udp = fins_payload(0xEF)
     tcp = fins_tcp_frame(2, fins_payload(5))
@@ -462,6 +552,14 @@ def self_test() -> None:
     assert [reply[3] for reply in unknown] == [0x00, 0x04]
     assert unknown[-1][10:15] == bytes([0xC0, 0xC0, 0x81, 0x02, 0x02])
 
+    mb_regular = modbus_pdu_response(bytes([0x2B, 0x0E, 0x02, 0x00]))
+    assert mb_regular[:7] == bytes([0x2B, 0x0E, 0x02, 0x03, 0x00, 0x00, 7])
+    mb_extended = modbus_pdu_response(bytes([0x2B, 0x0E, 0x03, 0x80]))
+    assert mb_extended[:7] == bytes([0x2B, 0x0E, 0x03, 0x03, 0x00, 0x00, 1])
+    mb_rsi = modbus_pdu_response(bytes([0x11]))
+    assert mb_rsi[:4] == bytes([0x11, 19, 0x01, 0xFF])
+    assert modbus_pdu_response(bytes([0x03, 0x00, 0x00, 0x00, 0x01])) == bytes([0x83, 0x01])
+
 
 if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) == 2 else ""
@@ -475,5 +573,7 @@ if __name__ == "__main__":
         asyncio.run(run_dnp3())
     elif mode == "ads":
         asyncio.run(run_ads())
+    elif mode == "modbus":
+        asyncio.run(run_modbus())
     else:
-        raise SystemExit("usage: responders.py {fins|fox|dnp3|ads|self-test}")
+        raise SystemExit("usage: responders.py {fins|fox|dnp3|ads|modbus|self-test}")

@@ -16,6 +16,7 @@ mod fins;
 mod fox;
 mod http;
 mod iec61850;
+mod modbus;
 mod netbios;
 mod ntlm;
 mod opcua;
@@ -80,6 +81,7 @@ pub struct Selection {
     pub fox: bool,
     pub dnp3: bool,
     pub iec61850: bool,
+    pub modbus_tcp: bool,
     pub netbios: bool,
     pub smb: bool,
     pub rpc: bool,
@@ -97,6 +99,7 @@ impl Selection {
             || self.fox
             || self.dnp3
             || self.iec61850
+            || self.modbus_tcp
             || self.netbios
             || self.smb
             || self.rpc
@@ -114,6 +117,7 @@ impl Selection {
             (self.fox, "Fox"),
             (self.dnp3, "DNP3"),
             (self.iec61850, "IEC 61850"),
+            (self.modbus_tcp, "Modbus TCP"),
             (self.netbios, "NetBIOS"),
             (self.smb, "SMB"),
             (self.rpc, "RPC"),
@@ -139,6 +143,7 @@ impl Default for Selection {
             fox: true,
             dnp3: true,
             iec61850: true,
+            modbus_tcp: true,
             netbios: true,
             smb: true,
             rpc: true,
@@ -256,6 +261,11 @@ pub async fn scan_with_cancellation(
                 },
                 &completed,
             ),
+            collect_probe(
+                14,
+                probe_if(selection.modbus_tcp, modbus::probe(target)),
+                &completed,
+            ),
         );
     };
     let cancellation = async {
@@ -309,6 +319,12 @@ pub async fn scan_with_cancellation(
         (selection.http, Source::Http, "http", take(11)),
         (selection.http, Source::Https, "https", take(12)),
         (selection.ads, Source::BeckhoffAds, "beckhoff-ads", take(13)),
+        (
+            selection.modbus_tcp,
+            Source::ModbusTcp,
+            "modbus-tcp",
+            take(14),
+        ),
     ];
     for (enabled, source, protocol, mut result) in results {
         if !enabled {
@@ -422,6 +438,7 @@ fn endpoint(
         "niagara-fox" => "tcp/1911,4911".into(),
         "dnp3" => "tcp/20000".into(),
         "iec61850" => "tcp/102 (MMS)".into(),
+        "modbus-tcp" => "tcp/502".into(),
         "netbios" => "udp/137".into(),
         "smb" => "tcp/445".into(),
         "rpc" => "tcp/135".into(),
@@ -486,6 +503,10 @@ fn diagnostic_stage(protocol: &str, message: &str) -> &'static str {
         "dnp3" => "dnp3-read",
         "iec61850" if message.contains("directory") => "mms-directory",
         "iec61850" => "mms-read",
+        "modbus-tcp" if message.contains("report server id") || message.contains("0x11") => {
+            "modbus-report-server-id"
+        }
+        "modbus-tcp" => "modbus-read-device-id",
         "netbios" => "node-status",
         "smb" if message.contains("identity") || message.contains("challenge") => "session-setup",
         "smb" => "negotiate",
@@ -718,6 +739,7 @@ mod tests {
             fox: false,
             dnp3: false,
             iec61850: false,
+            modbus_tcp: false,
             netbios: false,
             smb: false,
             rpc: false,
@@ -777,6 +799,7 @@ mod tests {
             fox: true,
             dnp3: false,
             iec61850: false,
+            modbus_tcp: false,
             netbios: false,
             smb: false,
             rpc: false,
@@ -876,6 +899,7 @@ mod tests {
             fox: false,
             dnp3: false,
             iec61850: false,
+            modbus_tcp: false,
             netbios: false,
             smb: false,
             rpc: false,
@@ -972,6 +996,7 @@ mod tests {
             fox: false,
             dnp3: false,
             iec61850: false,
+            modbus_tcp: false,
             netbios: false,
             smb: false,
             rpc: false,
@@ -1094,6 +1119,7 @@ mod tests {
             fox: true,
             dnp3: false,
             iec61850: false,
+            modbus_tcp: false,
             netbios: false,
             smb: false,
             rpc: false,
@@ -1217,6 +1243,7 @@ mod tests {
             fox: false,
             dnp3: false,
             iec61850: false,
+            modbus_tcp: false,
             netbios: false,
             smb: false,
             rpc: false,
@@ -1308,6 +1335,7 @@ mod tests {
             fox: false,
             dnp3: false,
             iec61850: false,
+            modbus_tcp: false,
             netbios: false,
             smb: false,
             rpc: false,
@@ -1317,7 +1345,7 @@ mod tests {
         };
         assert!(!disabled.any());
 
-        let mut selections = [disabled; 13];
+        let mut selections = [disabled; 14];
         selections[0].s7 = true;
         selections[1].enip = true;
         selections[2].bacnet = true;
@@ -1325,12 +1353,13 @@ mod tests {
         selections[4].fox = true;
         selections[5].dnp3 = true;
         selections[6].iec61850 = true;
-        selections[7].netbios = true;
-        selections[8].smb = true;
-        selections[9].rpc = true;
-        selections[10].http = true;
-        selections[11].opcua = true;
-        selections[12].ads = true;
+        selections[7].modbus_tcp = true;
+        selections[8].netbios = true;
+        selections[9].smb = true;
+        selections[10].rpc = true;
+        selections[11].http = true;
+        selections[12].opcua = true;
+        selections[13].ads = true;
 
         for (selection, expected) in selections.into_iter().zip([
             vec!["S7"],
@@ -1340,6 +1369,7 @@ mod tests {
             vec!["Fox"],
             vec!["DNP3"],
             vec!["IEC 61850"],
+            vec!["Modbus TCP"],
             vec!["NetBIOS"],
             vec!["SMB"],
             vec!["RPC"],
@@ -1432,6 +1462,12 @@ mod tests {
             ("dnp3", "other", "dnp3-read"),
             ("iec61850", "directory rejected", "mms-directory"),
             ("iec61850", "other", "mms-read"),
+            (
+                "modbus-tcp",
+                "Report Server ID (FC 0x11) failed",
+                "modbus-report-server-id",
+            ),
+            ("modbus-tcp", "other", "modbus-read-device-id"),
             ("netbios", "other", "node-status"),
             ("smb", "identity rejected", "session-setup"),
             ("smb", "NTLM challenge rejected", "session-setup"),

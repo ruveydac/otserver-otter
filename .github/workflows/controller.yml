@@ -29,7 +29,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      MANAGEMENT_REF: ${{ github.event_name == 'schedule' && 'main' || inputs.management_ref || '3fe070fa6811bf4d7baf823f9a7547d0b0e9966d' }}
+      MANAGEMENT_REF: ${{ github.event_name == 'schedule' && 'main' || inputs.management_ref || 'c2f96eeb456761d958446ef537e957f0426f4269' }}
     steps:
       - name: Require a reproducible management revision
         if: github.event_name != 'schedule'

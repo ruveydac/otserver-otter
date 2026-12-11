@@ -256,3 +256,58 @@ fn an_empty_api_key_environment_variable_does_not_shadow_the_configuration() {
     assert!(output_path.exists(), "{stderr}");
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[test]
+fn scan_with_self_report_enabled_and_network_probes_disabled_exports_host_observation() {
+    let directory = temporary_directory("self-report");
+    let executable = isolated_binary(&directory, b"{}");
+    let output_path = directory.join("self-report.json");
+    let output = Command::new(executable)
+        .args([
+            "scan",
+            "--target",
+            "127.0.0.1",
+            "--interface",
+            "lo",
+            "--source-mac",
+            "00:11:22:33:44:55",
+            "--output",
+        ])
+        .arg(&output_path)
+        .args([
+            "--ack-authorized",
+            "--self-report",
+            "--no-protocols",
+            "--no-arp",
+            "--no-profinet",
+            "--no-snmp",
+            "--no-lldp",
+            "--no-cdp",
+        ])
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let export: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&output_path).unwrap()).unwrap();
+    assert_eq!(export["format"], "otserver-scan");
+    assert_eq!(export["schemaVersion"], 2);
+    let devices = export["devices"].as_array().unwrap();
+    let unresolved = export["unresolved"].as_array().unwrap();
+    let has_self_report = devices.iter().any(|device| {
+        device["observations"]
+            .as_array()
+            .is_some_and(|obs| obs.iter().any(|item| item["source"] == "self-report"))
+    }) || unresolved
+        .iter()
+        .any(|item| item["source"] == "self-report");
+    assert!(
+        has_self_report,
+        "expected self-report observation in {export}"
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}

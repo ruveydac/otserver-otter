@@ -25,9 +25,10 @@ DEVICES = {
     "netbios": "02:00:00:00:00:18",
     "smb1": "02:00:00:00:00:19",
     "beckhoff_ads": "02:00:00:00:00:21",
+    "modbus": "02:00:00:00:00:22",
     "lldp": "02:00:00:00:00:FE",
 }
-TARGETS = [f"172.30.0.{number}" for number in range(10, 20)] + ["172.30.0.21"]
+TARGETS = [f"172.30.0.{number}" for number in range(10, 20)] + ["172.30.0.21", "172.30.0.22"]
 
 
 def run(*arguments: str, expected_status: int = 0) -> None:
@@ -88,6 +89,16 @@ def assert_full(result: dict) -> None:
     assert ads["raw"]["amsNetId"] == "172.30.0.21.1.1"
     assert ads["raw"]["discovery"]["outcome"] == "success"
     assert ads["raw"]["collectionComplete"] is True
+    modbus_device = by_mac(result, DEVICES["modbus"])
+    modbus = observation(modbus_device, "modbus-tcp")
+    assert modbus["fields"]["protocols"] == ["modbus-tcp"]
+    assert modbus["fields"]["vendor"] == "OTserver Lab"
+    assert modbus["fields"]["model"] == "MB-100-TCP"
+    assert modbus["fields"]["firmwareVersion"] == "1.2.3"
+    assert modbus["fields"]["name"] == "Pump Station 1"
+    assert ("tcp:502", "modbus-tcp") in {
+        (port["key"], port["source"]) for port in modbus_device["ports"]
+    }
     assert ads["raw"]["fieldSources"]["runtimeVersion"]["amsPort"] == 851
     endpoints = {endpoint["amsPort"]: endpoint for endpoint in ads["raw"]["endpoints"]}
     assert set(endpoints) == {10000, 851, 801}
@@ -682,6 +693,7 @@ def main() -> None:
         "--no-fox", "--no-dnp3", "--no-iec61850", "--no-opcua", "--no-snmp", "--no-lldp",
         "--no-http",
         "--no-ads",
+        "--no-modbus-tcp",
     )
     netbios_flags = (*native_flags, "--no-smb", "--no-rpc")
     disabled = scan(netbios_disabled_path, ["172.30.0.18"], *netbios_flags, "--no-netbios")
