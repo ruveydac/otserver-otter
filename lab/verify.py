@@ -96,7 +96,9 @@ def assert_full(result: dict) -> None:
     assert modbus["fields"]["model"] == "MB-100-TCP"
     assert modbus["fields"]["firmwareVersion"] == "1.2.3"
     assert modbus["fields"]["name"] == "Pump Station 1"
-    assert {"protocol": "tcp", "port": 502, "source": "modbus-tcp"} in modbus_device["ports"]
+    assert ("tcp:502", "modbus-tcp") in {
+        (port["key"], port["source"]) for port in modbus_device["ports"]
+    }
     assert ads["raw"]["fieldSources"]["runtimeVersion"]["amsPort"] == 851
     endpoints = {endpoint["amsPort"]: endpoint for endpoint in ads["raw"]["endpoints"]}
     assert set(endpoints) == {10000, 851, 801}
