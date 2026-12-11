@@ -391,6 +391,11 @@ fn scanner_report_bounds_adapter_and_address_inventory() {
     assert!(!report.os_version.is_empty());
     assert!(report.os_version.len() <= 256);
     assert_eq!(json["osVersion"].as_str(), Some(report.os_version.as_str()));
+    assert!(
+        report.capabilities.contains(&"self-report-v1"),
+        "{:?}",
+        report.capabilities
+    );
     assert!(report.interfaces.len() <= 32);
     assert_eq!(report.interfaces.len(), report.network_adapters.len());
     assert!(report.network_adapters.iter().all(|adapter| {
@@ -947,6 +952,7 @@ fn configuration_maps_profile_options_and_separate_credentials() {
         "noOpcua",
         "noSnmp",
         "noLldp",
+        "selfReport",
     ] {
         job.configuration[option] = json!(true);
     }
@@ -972,6 +978,7 @@ fn configuration_maps_profile_options_and_separate_credentials() {
             && !options.protocols.snmp
     );
     assert!(options.allow_dcp_source);
+    assert!(options.self_report);
     assert!(options.upload.is_none());
     assert_eq!(options.opcua.ports, vec![4841]);
     assert_eq!(options.ads.source_net_id, Some([192, 0, 2, 2, 1, 1]));
@@ -987,6 +994,7 @@ fn configuration_maps_profile_options_and_separate_credentials() {
     let standalone_config = mapped_config(&standalone_modbus, &api, &scanner()).unwrap();
     let standalone_options = resolve_scan(ScanArgs::default(), standalone_config, None).unwrap();
     assert!(!standalone_options.protocols.modbus_tcp);
+    assert!(!standalone_options.self_report);
     assert!(standalone_options.protocols.profinet);
 }
 
@@ -1011,6 +1019,7 @@ fn managed_configuration_rejects_unsafe_overrides_and_invalid_targets() {
         ("adsPorts", json!([851, 851])),
         ("noArp", json!("yes")),
         ("noModbusTcp", json!("yes")),
+        ("selfReport", json!("yes")),
     ] {
         let mut job = assignment(&api);
         job.configuration[key] = value;

@@ -104,6 +104,9 @@ pub struct ScanArgs {
     pub no_io_link: bool,
     #[arg(long)]
     pub allow_dcp_source: bool,
+    /// Include local host inventory (OS, hardware, adapters) as a self-report asset.
+    #[arg(long)]
+    pub self_report: bool,
     #[arg(long)]
     pub no_s7: bool,
     #[arg(long)]
@@ -224,6 +227,8 @@ pub struct ScannerConfig {
     pub no_io_link: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allow_dcp_source: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub self_report: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_s7: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -370,6 +375,7 @@ pub struct ScanOptions {
     pub output: PathBuf,
     pub protocols: ProtocolOptions,
     pub allow_dcp_source: bool,
+    pub self_report: bool,
     pub snmp: Vec<snmp::Settings>,
     pub opcua: otserver_otter::protocols::OpcuaSettings,
     pub ads: otserver_otter::protocols::AdsSettings,
@@ -920,6 +926,7 @@ pub fn resolve_scan(
             .unwrap_or_else(|| PathBuf::from("otserver-scan.json")),
         protocols,
         allow_dcp_source: args.allow_dcp_source || config.allow_dcp_source.unwrap_or(false),
+        self_report: args.self_report || config.self_report.unwrap_or(false),
         snmp: config
             .snmp
             .as_ref()
@@ -1705,6 +1712,25 @@ async fn scan_with_cdp_capture(
         warnings
             .push("Scan stopped by user; this export contains results collected so far.".into());
         logger.log("Stopping scan and writing collected results...".into());
+    }
+
+    if options.self_report && !stopped {
+        logger.log("Collecting scanner host self-report...".into());
+        let selected = options.interface.clone();
+        let mac = source_mac.clone();
+        let ifaces = interfaces.as_deref().unwrap_or_default().to_vec();
+        let report = tokio::task::spawn_blocking(move || {
+            otserver_otter::self_report::collect(&selected, &mac, &ifaces)
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+        if let Some(device) = report.device {
+            devices.push(device);
+        }
+        if let Some(observation) = report.unresolved {
+            unresolved.push(observation);
+        }
+        warnings.extend(report.warnings);
     }
 
     let devices = merge_devices(devices);
@@ -3000,6 +3026,7 @@ mod tests {
                 "noProtocols":true,
                 "noIoLink":true,
                 "allowDcpSource":true,
+                "selfReport":true,
                 "serverUrl":"https://otserver.example/base/",
                 "site":"site-1",
                 "apiKey":"config-key"
@@ -3022,6 +3049,7 @@ mod tests {
         assert!(resolved.protocols.pn_epm);
         assert!(!resolved.protocols.io_link);
         assert!(resolved.allow_dcp_source);
+        assert!(resolved.self_report);
         assert!(!resolved.protocols.s7);
         assert!(!resolved.protocols.enip);
         assert!(!resolved.protocols.bacnet);
@@ -3092,6 +3120,7 @@ mod tests {
             disable_pn_epm: Some(false),
             no_io_link: Some(false),
             allow_dcp_source: Some(false),
+            self_report: Some(true),
             no_s7: Some(true),
             no_enip: Some(false),
             no_bacnet: Some(true),
@@ -3377,6 +3406,7 @@ mod tests {
             "scan",
             "--ack-authorized",
             "--allow-dcp-source",
+            "--self-report",
             "--no-arp",
             "--no-profinet",
             "--disable-pn-epm",
@@ -3407,6 +3437,7 @@ mod tests {
             panic!("expected scan command");
         };
         assert!(args.allow_dcp_source);
+        assert!(args.self_report);
         assert!(args.no_arp);
         assert!(args.no_profinet);
         assert!(args.disable_pn_epm);
@@ -3579,6 +3610,7 @@ mod tests {
         let resolved = resolve_scan(cli, ScannerConfig::default(), None).unwrap();
         assert_eq!(resolved.protocols, ProtocolOptions::default());
         assert!(!resolved.allow_dcp_source);
+        assert!(!resolved.self_report);
         assert_eq!(resolved.snmp, vec![snmp::Settings::default()]);
         assert_eq!(snmp::resolved_version(&resolved.snmp[0]), "2c");
         assert!(snmp::auth(&resolved.snmp[0]).is_ok());
@@ -4324,6 +4356,7 @@ mod tests {
             output: output.clone(),
             protocols: ProtocolOptions::default(),
             allow_dcp_source: false,
+            self_report: false,
             snmp: vec![snmp::Settings::default()],
             opcua: protocols::OpcuaSettings::default(),
             ads: protocols::AdsSettings::default(),
@@ -4381,6 +4414,7 @@ mod tests {
             output: output.clone(),
             protocols,
             allow_dcp_source: false,
+            self_report: false,
             snmp: Vec::new(),
             opcua: protocols::OpcuaSettings::default(),
             ads: protocols::AdsSettings::default(),
@@ -4580,6 +4614,7 @@ mod tests {
             output,
             protocols: no_protocols(),
             allow_dcp_source: false,
+            self_report: false,
             snmp: Vec::new(),
             opcua: protocols::OpcuaSettings::default(),
             ads: protocols::AdsSettings::default(),
@@ -4730,6 +4765,7 @@ mod tests {
             output: output.clone(),
             protocols,
             allow_dcp_source: false,
+            self_report: false,
             snmp: Vec::new(),
             opcua: protocols::OpcuaSettings {
                 ports: vec![port],
@@ -4806,6 +4842,7 @@ mod tests {
             output: output.clone(),
             protocols,
             allow_dcp_source: false,
+            self_report: false,
             snmp: Vec::new(),
             opcua: protocols::OpcuaSettings::default(),
             ads: protocols::AdsSettings::default(),
@@ -4856,6 +4893,7 @@ mod tests {
             output: output.clone(),
             protocols,
             allow_dcp_source: false,
+            self_report: false,
             snmp: vec![snmp::Settings {
                 version: Some("unsupported".into()),
                 ..snmp::Settings::default()
@@ -4934,6 +4972,7 @@ mod tests {
             output: output.clone(),
             protocols: ProtocolOptions::default(),
             allow_dcp_source: false,
+            self_report: false,
             snmp: vec![snmp::Settings::default()],
             opcua: protocols::OpcuaSettings::default(),
             ads: protocols::AdsSettings::default(),
@@ -4966,6 +5005,7 @@ mod tests {
                 output: output.clone(),
                 protocols: no_protocols(),
                 allow_dcp_source: false,
+                self_report: false,
                 snmp: Vec::new(),
                 opcua: protocols::OpcuaSettings::default(),
                 ads: protocols::AdsSettings::default(),
@@ -4994,6 +5034,41 @@ mod tests {
         tokio::fs::remove_file(output).await.unwrap();
     }
 
+    #[tokio::test]
+    async fn self_report_scan_with_probes_disabled_exports_host_observation() {
+        let output = std::env::temp_dir().join(format!("{}.json", Uuid::new_v4()));
+        let mut scan_config = empty_batch_scan("Self report", output.clone());
+        scan_config.options.self_report = true;
+        let result = run_scan_batch(
+            &[scan_config],
+            &DeviceLogger::default(),
+            &Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+
+        assert_eq!(
+            result,
+            BatchResult {
+                completed: 1,
+                ..BatchResult::default()
+            }
+        );
+        let export: ScanExport =
+            serde_json::from_slice(&tokio::fs::read(&output).await.unwrap()).unwrap();
+        assert!(!export.scan.partial);
+        let has_self_report = export.devices.iter().any(|device| {
+            device
+                .observations
+                .iter()
+                .any(|obs| obs.source == Source::SelfReport)
+        }) || export
+            .unresolved
+            .iter()
+            .any(|obs| obs.source == Source::SelfReport);
+        assert!(has_self_report);
+        tokio::fs::remove_file(output).await.unwrap();
+    }
+
     fn empty_batch_scan(name: &str, output: PathBuf) -> ConfiguredScan {
         ConfiguredScan {
             name: name.into(),
@@ -5004,6 +5079,7 @@ mod tests {
                 output,
                 protocols: no_protocols(),
                 allow_dcp_source: false,
+                self_report: false,
                 snmp: Vec::new(),
                 opcua: protocols::OpcuaSettings::default(),
                 ads: protocols::AdsSettings::default(),
@@ -5923,6 +5999,7 @@ mod tests {
                         ads: false,
                     },
                     allow_dcp_source: false,
+                    self_report: false,
                     snmp: Vec::new(),
                     opcua: protocols::OpcuaSettings::default(),
                     ads: protocols::AdsSettings::default(),

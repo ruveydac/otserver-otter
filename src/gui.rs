@@ -275,6 +275,7 @@ pub struct GuiApp {
     pn_epm_enabled: bool,
     io_link_enabled: bool,
     allow_dcp_source: bool,
+    self_report: bool,
     s7_enabled: bool,
     enip_enabled: bool,
     bacnet_enabled: bool,
@@ -354,6 +355,7 @@ impl GuiApp {
             pn_epm_enabled: true,
             io_link_enabled: true,
             allow_dcp_source: false,
+            self_report: false,
             s7_enabled: true,
             enip_enabled: true,
             bacnet_enabled: true,
@@ -445,6 +447,7 @@ impl GuiApp {
         self.pn_epm_enabled = !config.disable_pn_epm.unwrap_or(false);
         self.io_link_enabled = !config.no_io_link.unwrap_or(false);
         self.allow_dcp_source = config.allow_dcp_source.unwrap_or(false);
+        self.self_report = config.self_report.unwrap_or(false);
         self.s7_enabled = !(legacy_native_disabled || config.no_s7.unwrap_or(false));
         self.enip_enabled = !(legacy_native_disabled || config.no_enip.unwrap_or(false));
         self.bacnet_enabled = !(legacy_native_disabled || config.no_bacnet.unwrap_or(false));
@@ -589,6 +592,7 @@ impl GuiApp {
         config.disable_pn_epm = (!self.pn_epm_enabled).then_some(true);
         config.no_io_link = (!self.io_link_enabled).then_some(true);
         config.allow_dcp_source = self.allow_dcp_source.then_some(true);
+        config.self_report = self.self_report.then_some(true);
         config.no_s7 = (!self.s7_enabled).then_some(true);
         config.no_enip = (!self.enip_enabled).then_some(true);
         config.no_bacnet = (!self.bacnet_enabled).then_some(true);
@@ -1179,6 +1183,7 @@ impl GuiApp {
                                 ("PROFINET PNIO EPM", &mut self.pn_epm_enabled),
                                 ("IO-Link devices", &mut self.io_link_enabled),
                                 ("Allow DCP source", &mut self.allow_dcp_source),
+                                ("Self-report", &mut self.self_report),
                                 ("S7", &mut self.s7_enabled),
                                 ("EtherNet/IP", &mut self.enip_enabled),
                                 ("BACnet", &mut self.bacnet_enabled),
@@ -1706,6 +1711,11 @@ fn json_value_text(value: &serde_json::Value) -> String {
     }
 }
 
+fn app_icon() -> egui::IconData {
+    eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
+        .expect("bundled application icon PNG must be valid")
+}
+
 pub fn run_gui() -> Result<(), String> {
     let configs = load_config()?;
     #[cfg(windows)]
@@ -1718,6 +1728,7 @@ pub fn run_gui() -> Result<(), String> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1200.0, 760.0])
             .with_min_inner_size([500.0, 500.0])
+            .with_icon(app_icon())
             .with_title(format!("OTserver Otter {}", otserver_otter::VERSION)),
         ..Default::default()
     };
@@ -2732,6 +2743,21 @@ mod tests {
     }
 
     #[test]
+    fn self_report_toggle_roundtrips() {
+        for enabled in [false, true] {
+            let config = ScannerConfig {
+                self_report: enabled.then_some(true),
+                ..ScannerConfig::default()
+            };
+            let mut app = GuiApp::new(ScannerConfigs::Single(Box::new(config)));
+            assert_eq!(app.self_report, enabled);
+            assert_eq!(app.to_config().self_report, enabled.then_some(true));
+            app.self_report = !enabled;
+            assert_eq!(app.to_config().self_report, (!enabled).then_some(true));
+        }
+    }
+
+    #[test]
     fn pn_epm_toggle_roundtrips_independently_of_dcp() {
         for disabled in [false, true] {
             let config = ScannerConfig {
@@ -3171,5 +3197,13 @@ mod tests {
             added.configs()[3].output.as_deref(),
             Some(std::path::Path::new("scan-4"))
         );
+    }
+
+    #[test]
+    fn app_icon_decodes_expected_rgba_dimensions() {
+        let icon = super::app_icon();
+        assert_eq!(icon.width, 256);
+        assert_eq!(icon.height, 256);
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
     }
 }

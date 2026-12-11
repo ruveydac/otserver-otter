@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="none" role="img" aria-labelledby="title desc">
+  <title id="title">Otter and industrial robot arm</title>
+  <desc id="desc">A friendly brown otter in the foreground, with an orange articulated industrial robot arm and open gripper behind it on a navy and teal rounded-square background.</desc>
+  <defs>
+    <linearGradient id="background" x1="40" y1="16" x2="472" y2="512" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#173647"/>
+      <stop offset="1" stop-color="#0A1928"/>
+    </linearGradient>
+    <linearGradient id="fur" x1="154" y1="182" x2="278" y2="431" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#AE7854"/>
+      <stop offset="1" stop-color="#79503B"/>
+    </linearGradient>
+    <linearGradient id="orange" x1="265" y1="122" x2="423" y2="365" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFC16B"/>
+      <stop offset="1" stop-color="#F07E35"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="8" y="8" width="496" height="496" rx="108" fill="url(#background)"/>
+  <circle cx="258" cy="244" r="181" fill="#20545B"/>
+  <circle cx="258" cy="244" r="153" stroke="#69B7AF" stroke-opacity=".16" stroke-width="2"/>
+  <path d="M64 417H448" stroke="#49717A" stroke-width="4" stroke-linecap="round"/>
+  <ellipse cx="264" cy="434" rx="170" ry="19" fill="#061624" fill-opacity=".55"/>
+
+  <!-- Industrial arm: base, drive housing, articulated links and open gripper. -->
+  <g stroke="#122632" stroke-width="9" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M350 370H426L436 417H339Z" fill="#D8632D"/>
+    <rect x="327" y="407" width="121" height="27" rx="9" fill="#8FAFB6"/>
+    <path d="M372 372L388 301L423 306L410 372Z" fill="url(#orange)"/>
+    <path d="M387 305L346 206L381 185L424 288Z" fill="url(#orange)"/>
+    <path d="M352 196L266 151L287 116L381 164Z" fill="url(#orange)"/>
+    <circle cx="403" cy="300" r="32" fill="#E78A42"/>
+    <circle cx="403" cy="300" r="15" fill="#B8CED0" stroke-width="7"/>
+    <circle cx="365" cy="184" r="31" fill="#F7A552"/>
+    <circle cx="365" cy="184" r="13" fill="#B8CED0" stroke-width="7"/>
+    <circle cx="277" cy="136" r="24" fill="#F5A14F"/>
+    <circle cx="277" cy="136" r="8" fill="#B8CED0" stroke-width="5"/>
+    <!-- Rounded, symmetrical pincer with a clear opening below. -->
+    <path d="M257 137L239 126" stroke="#122632" stroke-width="23"/>
+    <path d="M257 137L239 126" stroke="#B8CED0" stroke-width="14"/>
+    <path d="M228 132C210 136 208 154 222 165M240 132C258 136 260 154 246 165" stroke="#122632" stroke-width="19"/>
+    <path d="M228 132C210 136 208 154 222 165M240 132C258 136 260 154 246 165" stroke="#B8CED0" stroke-width="11"/>
+    <rect x="224" y="119" width="20" height="18" rx="7" fill="#8FAFB6" stroke-width="5"/>
+    <path d="M218 143C216 148 218 153 221 155M250 143C252 148 250 153 247 155" stroke="#E3F3EF" stroke-width="3"/>
+    <path d="M356 223L375 265" stroke="#FFCE87" stroke-width="5"/>
+    <path d="M306 145L333 159" stroke="#FFE0A6" stroke-width="5"/>
+    <path d="M350 421H360M416 421H426" stroke="#45616C" stroke-width="5"/>
+  </g>
+
+  <!-- Otter silhouette in front of the arm. -->
+  <g stroke="#302B2B" stroke-width="8" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M173 368C137 366 102 373 85 395C72 413 85 428 111 426C147 424 175 411 191 398Z" fill="#86563E"/>
+    <path d="M113 410C134 407 154 398 165 388" stroke="#B4835A" stroke-width="5"/>
+    <path d="M155 298C135 319 132 348 137 378C143 417 171 435 212 435C253 435 282 413 286 378C290 346 279 317 259 299Z" fill="url(#fur)"/>
+    <path d="M183 304C159 329 156 370 169 400C179 423 237 426 253 401C269 375 258 329 236 309Z" fill="#EED5B0" stroke="none"/>
+    <path d="M164 406C145 406 139 416 145 427C150 437 178 438 190 430L192 418" fill="#946347"/>
+    <path d="M235 418L237 430C250 438 278 437 283 426C289 414 276 406 260 408" fill="#946347"/>
+
+    <circle cx="150" cy="207" r="23" fill="#966347"/>
+    <circle cx="264" cy="207" r="23" fill="#966347"/>
+    <circle cx="150" cy="207" r="10" fill="#D7AB83" stroke="none"/>
+    <circle cx="264" cy="207" r="10" fill="#D7AB83" stroke="none"/>
+    <path d="M128 249C128 205 160 178 207 178C256 178 287 207 287 249C287 294 254 323 207 323C158 323 128 294 128 249Z" fill="url(#fur)"/>
+    <path d="M146 255C146 239 159 231 175 235C190 239 193 250 207 250C221 250 224 238 240 235C258 231 272 241 272 258C272 288 242 308 207 308C172 308 146 287 146 255Z" fill="#F2DCBD" stroke="none"/>
+    <path d="M170 220C174 217 179 217 183 219M232 219C237 217 242 218 245 221" stroke="#6B4538" stroke-width="5"/>
+    <ellipse cx="177" cy="239" rx="8" ry="10" fill="#182A30" stroke="none"/>
+    <ellipse cx="239" cy="239" rx="8" ry="10" fill="#182A30" stroke="none"/>
+    <circle cx="180" cy="235" r="2.5" fill="white" stroke="none"/>
+    <circle cx="242" cy="235" r="2.5" fill="white" stroke="none"/>
+    <path d="M196 260C196 252 220 252 220 260C220 267 212 272 208 272C204 272 196 267 196 260Z" fill="#263036" stroke-width="3"/>
+    <path d="M208 271V278M208 278C201 286 191 284 188 278M208 278C215 286 225 284 228 278" stroke-width="4"/>
+    <path d="M168 269L140 263M166 279L137 281M247 269L275 263M249 279L278 281" stroke="#806450" stroke-width="3.5"/>
+    <ellipse cx="163" cy="257" rx="8" ry="4" fill="#D49A7F" stroke="none"/>
+    <ellipse cx="253" cy="257" rx="8" ry="4" fill="#D49A7F" stroke="none"/>
+
+    <path d="M145 329C143 348 160 365 184 362C196 360 199 348 189 342L168 331" fill="#A37150"/>
+    <path d="M272 329C275 347 257 364 232 362C220 360 218 348 228 342L250 331" fill="#A37150"/>
+    <path d="M176 347L181 351M239 351L244 347" stroke="#D6AB80" stroke-width="4"/>
+  </g>
+
+  <!-- Small industrial accent, kept outside the character silhouette. -->
+  <path d="M111 128V146M102 137H120" stroke="#8FD7CD" stroke-width="5" stroke-linecap="round"/>
+  <circle cx="416" cy="215" r="5" fill="#8FD7CD"/>
+</svg>

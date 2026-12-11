@@ -9,6 +9,7 @@ pub mod passive;
 pub mod profinet;
 pub(crate) mod profinet_database;
 pub mod protocols;
+pub mod self_report;
 pub mod snmp;
 pub mod traffic;
 pub mod update;

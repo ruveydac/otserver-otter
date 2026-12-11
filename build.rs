@@ -20,11 +20,13 @@ fn main() {
     println!("cargo:rustc-env=OTTER_BUILD_VERSION={build_version}");
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        println!("cargo:rerun-if-changed=assets/icon.ico");
         let numeric_version = numeric_version(&build_version)
             .or_else(|| numeric_version(&package_version))
             .expect("Cargo package version must contain numeric components");
         let mut resource = winresource::WindowsResource::new();
         resource
+            .set_icon("assets/icon.ico")
             .set("CompanyName", "OTserver")
             .set("FileDescription", "Read-only OT discovery for OTserver")
             .set("FileVersion", &build_version)

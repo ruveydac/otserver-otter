@@ -33,6 +33,7 @@
   "opcuaPorts",
   "opcuaUsername",
   "output",
+  "selfReport",
   "serverUrl",
   "site",
   "snmp",

@@ -295,6 +295,10 @@ Managed Modbus TCP disablement requires scanner version 0.20.0 or newer; managem
 `noModbusTcp: false`.
 `--disable-pn-epm` and `disablePnEpm` independently disable PROFINET PNIO EPM/record reads while
 leaving DCP enabled; the GUI exposes a matching toggle.
+`--self-report`, `selfReport`, and the GUI toggle are disabled by default; when enabled, Otter
+collects local host OS, SMBIOS/DMI hardware, hypervisor, timezone, and adapter facts as a
+`self-report` observation without `raw.serialClaim` or credentials. Managed `selfReport: true`
+requires the `self-report-v1` capability; management omits `selfReport: false`.
 
 ADS discovery uses `adsTargetNetIds` to map target IPv4 strings to their six-octet AMS NetIDs when
 UDP ServerInfo is unavailable, `adsSourceNetId` to override the scanner NetID derived from the local

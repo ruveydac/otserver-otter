@@ -104,6 +104,7 @@ pub enum Source {
     OsFingerprint,
     ProfinetDcp,
     S7,
+    SelfReport,
     Snmp,
     Unknown,
 }
@@ -129,6 +130,7 @@ impl Source {
             Self::OsFingerprint => "os-fingerprint",
             Self::ProfinetDcp => "profinet-dcp",
             Self::S7 => "s7",
+            Self::SelfReport => "self-report",
             Self::Snmp => "snmp",
             Self::Unknown => "unknown",
         }
@@ -612,6 +614,32 @@ mod tests {
     }
 
     #[test]
+    fn self_report_observation_roundtrips_with_the_canonical_source() {
+        let mut scan = export(vec![]);
+        scan.unresolved.push(Observation {
+            source: Source::SelfReport,
+            fields: BTreeMap::from([("hostname".into(), json!("otter-host"))]),
+            raw: json!({ "architecture": "x86_64" }),
+            ..observation()
+        });
+        validate(&scan).unwrap();
+        let value = serde_json::to_value(scan).unwrap();
+        let source = &value["unresolved"][0]["source"];
+        assert_eq!(source, "self-report");
+        let schema: Value =
+            serde_json::from_str(include_str!("../contracts/otserver-scan-v2.schema.json"))
+                .unwrap();
+        assert!(
+            schema["$defs"]["observation"]["properties"]["source"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(source)
+        );
+        let restored: ScanExport = serde_json::from_value(value).unwrap();
+        assert_eq!(restored.unresolved[0].source, Source::SelfReport);
+    }
+
+    #[test]
     fn labels_all_sources_and_discards_invalid_merge_identities() {
         let labels = [
             Source::Arp,
@@ -629,6 +657,7 @@ mod tests {
             Source::OsFingerprint,
             Source::ProfinetDcp,
             Source::S7,
+            Source::SelfReport,
             Source::Snmp,
             Source::Unknown,
         ]
@@ -639,7 +668,8 @@ mod tests {
         assert_eq!(labels[7], "modbus-tcp");
         assert_eq!(labels[8], "netbios");
         assert_eq!(labels[11], "opc-ua");
-        assert_eq!(labels[16], "unknown");
+        assert_eq!(labels[15], "self-report");
+        assert_eq!(labels[17], "unknown");
         let devices = merge_devices(vec![
             Device {
                 mac_address: "invalid".into(),

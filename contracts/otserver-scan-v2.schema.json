@@ -116,6 +116,7 @@
             "os-fingerprint",
             "profinet-dcp",
             "s7",
+            "self-report",
             "snmp",
             "unknown"
           ]
