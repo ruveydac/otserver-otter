@@ -119,6 +119,8 @@ pub struct ScanArgs {
     #[arg(long)]
     pub no_iec61850: bool,
     #[arg(long)]
+    pub no_modbus_tcp: bool,
+    #[arg(long)]
     pub no_netbios: bool,
     #[arg(long)]
     pub no_smb: bool,
@@ -236,6 +238,8 @@ pub struct ScannerConfig {
     pub no_dnp3: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_iec61850: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_modbus_tcp: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_netbios: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -398,6 +402,7 @@ pub struct ProtocolOptions {
     pub fox: bool,
     pub dnp3: bool,
     pub iec61850: bool,
+    pub modbus_tcp: bool,
     pub netbios: bool,
     pub smb: bool,
     pub rpc: bool,
@@ -423,6 +428,7 @@ impl Default for ProtocolOptions {
             fox: true,
             dnp3: true,
             iec61850: true,
+            modbus_tcp: true,
             netbios: true,
             smb: true,
             rpc: true,
@@ -852,6 +858,9 @@ pub fn resolve_scan(
         fox: !(no_native_protocols || args.no_fox || config.no_fox.unwrap_or(false)),
         dnp3: !(no_native_protocols || args.no_dnp3 || config.no_dnp3.unwrap_or(false)),
         iec61850: !(no_native_protocols || args.no_iec61850 || config.no_iec61850.unwrap_or(false)),
+        modbus_tcp: !(no_native_protocols
+            || args.no_modbus_tcp
+            || config.no_modbus_tcp.unwrap_or(false)),
         netbios: !(no_native_protocols || args.no_netbios || config.no_netbios.unwrap_or(false)),
         smb: !(no_native_protocols || args.no_smb || config.no_smb.unwrap_or(false)),
         rpc: !(no_native_protocols || args.no_rpc || config.no_rpc.unwrap_or(false)),
@@ -1546,6 +1555,7 @@ async fn scan_with_cdp_capture(
         fox: options.protocols.fox,
         dnp3: options.protocols.dnp3,
         iec61850: options.protocols.iec61850,
+        modbus_tcp: options.protocols.modbus_tcp,
         netbios: options.protocols.netbios,
         smb: options.protocols.smb,
         rpc: options.protocols.rpc,
@@ -2899,6 +2909,7 @@ mod tests {
             fox: false,
             dnp3: false,
             iec61850: false,
+            modbus_tcp: false,
             netbios: false,
             smb: false,
             rpc: false,
@@ -3018,6 +3029,7 @@ mod tests {
         assert!(!resolved.protocols.fox);
         assert!(!resolved.protocols.dnp3);
         assert!(!resolved.protocols.iec61850);
+        assert!(!resolved.protocols.modbus_tcp);
         assert!(!resolved.protocols.netbios);
         assert!(!resolved.protocols.opcua);
         assert!(resolved.protocols.snmp);
@@ -3087,6 +3099,7 @@ mod tests {
             no_fox: Some(true),
             no_dnp3: Some(true),
             no_iec61850: Some(true),
+            no_modbus_tcp: Some(true),
             no_netbios: Some(true),
             no_smb: Some(true),
             no_rpc: Some(true),
@@ -3375,6 +3388,7 @@ mod tests {
             "--no-fox",
             "--no-dnp3",
             "--no-iec61850",
+            "--no-modbus-tcp",
             "--no-netbios",
             "--no-http",
             "--no-ads",
@@ -3404,6 +3418,7 @@ mod tests {
         assert!(args.no_fox);
         assert!(args.no_dnp3);
         assert!(args.no_iec61850);
+        assert!(args.no_modbus_tcp);
         assert!(args.no_netbios);
         assert!(args.no_http);
         assert!(args.no_ads);
@@ -5896,6 +5911,7 @@ mod tests {
                         fox: false,
                         dnp3: false,
                         iec61850: false,
+                        modbus_tcp: false,
                         netbios: false,
                         smb: false,
                         rpc: false,

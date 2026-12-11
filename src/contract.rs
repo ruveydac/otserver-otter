@@ -96,6 +96,7 @@ pub enum Source {
     Https,
     Iec61850,
     Lldp,
+    ModbusTcp,
     Netbios,
     NiagaraFox,
     OmronFins,
@@ -120,6 +121,7 @@ impl Source {
             Self::Https => "https",
             Self::Iec61850 => "iec61850",
             Self::Lldp => "lldp",
+            Self::ModbusTcp => "modbus-tcp",
             Self::Netbios => "netbios",
             Self::NiagaraFox => "niagara-fox",
             Self::OmronFins => "omron-fins",
@@ -619,6 +621,7 @@ mod tests {
             Source::EthernetIp,
             Source::Iec61850,
             Source::Lldp,
+            Source::ModbusTcp,
             Source::Netbios,
             Source::NiagaraFox,
             Source::OmronFins,
@@ -633,9 +636,10 @@ mod tests {
         assert_eq!(labels[0], "arp");
         assert_eq!(labels[2], "dnp3");
         assert_eq!(labels[3], "cdp");
-        assert_eq!(labels[7], "netbios");
-        assert_eq!(labels[10], "opc-ua");
-        assert_eq!(labels[15], "unknown");
+        assert_eq!(labels[7], "modbus-tcp");
+        assert_eq!(labels[8], "netbios");
+        assert_eq!(labels[11], "opc-ua");
+        assert_eq!(labels[16], "unknown");
         let devices = merge_devices(vec![
             Device {
                 mac_address: "invalid".into(),

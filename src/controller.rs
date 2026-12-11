@@ -1493,6 +1493,7 @@ fn mapped_config(
         "noFox",
         "noDnp3",
         "noIec61850",
+        "noModbusTcp",
         "noNetbios",
         "noSmb",
         "noRpc",

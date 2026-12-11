@@ -938,6 +938,7 @@ fn configuration_maps_profile_options_and_separate_credentials() {
         "noFox",
         "noDnp3",
         "noIec61850",
+        "noModbusTcp",
         "noNetbios",
         "noSmb",
         "noRpc",
@@ -961,6 +962,8 @@ fn configuration_maps_profile_options_and_separate_credentials() {
             && !options.protocols.profinet
             && !options.protocols.pn_epm
             && !options.protocols.io_link
+            && !options.protocols.iec61850
+            && !options.protocols.modbus_tcp
             && !options.protocols.netbios
             && !options.protocols.smb
             && !options.protocols.rpc
@@ -978,6 +981,13 @@ fn configuration_maps_profile_options_and_separate_credentials() {
     );
     assert_eq!(options.ads.ams_ports, [851, 801]);
     assert_eq!(options.snmp[0].username.as_deref(), Some("inventory"));
+
+    let mut standalone_modbus = assignment(&api);
+    standalone_modbus.configuration["noModbusTcp"] = json!(true);
+    let standalone_config = mapped_config(&standalone_modbus, &api, &scanner()).unwrap();
+    let standalone_options = resolve_scan(ScanArgs::default(), standalone_config, None).unwrap();
+    assert!(!standalone_options.protocols.modbus_tcp);
+    assert!(standalone_options.protocols.profinet);
 }
 
 #[test]
@@ -1000,6 +1010,7 @@ fn managed_configuration_rejects_unsafe_overrides_and_invalid_targets() {
         ("adsTargetNetIds", json!({"not-an-ip": "10.0.0.1.1.1"})),
         ("adsPorts", json!([851, 851])),
         ("noArp", json!("yes")),
+        ("noModbusTcp", json!("yes")),
     ] {
         let mut job = assignment(&api);
         job.configuration[key] = value;

@@ -9,7 +9,8 @@ OTserver Otter is a read-only Rust discovery CLI and GUI for Windows and Linux. 
 assets with native ARP, PROFINET DCP Identify and PNIO I&M record reads (EPM endpoint mapping,
 bounded read requests, and DCE/RPC fragmentation/FACK handling), S7 identity, EtherNet/IP List
 Identity, BACnet ReadProperty, Omron FINS identity, Beckhoff ADS/AMS ServerInfo and bounded
-ReadDeviceInfo/ReadState requests, Niagara Fox hello, DNP3 Group 0 device attributes, NetBIOS Node
+ReadDeviceInfo/ReadState requests, Niagara Fox hello, DNP3 Group 0 device attributes, Modbus TCP
+read-only device identification (FC 0x2B/0x0E and FC 0x11), NetBIOS Node
 Status, SMB1/2/3 and RPC NTLM challenge identity, OPC UA asset discovery,
 HTTP/HTTPS status/title/Server-header collection,
 SNMP GET/WALK, LLDP, and CDP. It exports
@@ -51,7 +52,20 @@ instructions are in `README.md`; detailed operator and development guidance foll
   disablement requires scanner version 0.18.0 or newer.
 - Keep discovery read-only. Do not add configuration writes, DCP Set, SNMP SET, DNP3 writes,
   operates, class assignment, freezes, or restarts, brute force, exploits, vulnerability scripts, or
-  Modbus requests without an explicit product decision and safety review.
+  arbitrary Modbus requests without an explicit product decision and safety review.
+- Modbus TCP discovery (explicitly approved as read-only device identification) probes TCP 502 with
+  bounded Unit ID fallback (`0xFF`, then `0x01`, then `0x00` only on timeout, peer close, or gateway
+  exceptions `0x0A`/`0x0B`), stopping at the first active Unit ID. It sends MBAP + FC `0x2B` / MEI
+  `0x0E` (Read Device Identification: Regular `0x02` first, falling back to Basic `0x01` on `0x01`/
+  `0x03`, bounded `more_follows == 0xFF` pagination capped at 8 requests with monotonic object IDs,
+  and bounded Extended `0x03` reads when `conformity_level` advertises Extended support without
+  promoting `0x80..0xFF` objects to `serialNumber`). Only when `0x2B/0x0E` fails with `0x01`/`0x02`/
+  `0x03` or returns zero objects does it issue a single read-only FC `0x11` (Report Server ID) on
+  the active Unit ID. Never send coil/register reads (`0x01`–`0x04`), diagnostics (`0x08`),
+  CANopen/MEI `0x0D`, or any write/file/program function codes. Strictly validate MBAP Transaction ID
+  (incremented per request), Protocol ID `0x0000`, matching Unit ID, and frame length; reject
+  truncated, oversized, or unsolicited frames. `--no-modbus-tcp`, `noModbusTcp`, the GUI toggle, and
+  legacy `noProtocols` disable this probe.
 - Keep protocol framing and parsing in `src/protocols/` or the existing dedicated modules. Reject
   truncated, oversized, mismatched, or unsolicited responses.
 - Beckhoff ADS sends one unicast ServerInfo request to UDP 48899 and only `ReadDeviceInfo` and
@@ -271,12 +285,14 @@ after enrollment. Run enrollment/installation off the UI thread, require the aut
 and never persist the token or managed protocol credentials.
 
 All discovery protocols are enabled by default. CLI `--no-<protocol>` switches and JSON `noArp`,
-`noProfinet`, `noS7`, `noEnip`, `noIoLink`, `noBacnet`, `noFins`, `noFox`, `noDnp3`, `noIec61850`, `noNetbios`,
+`noProfinet`, `noS7`, `noEnip`, `noIoLink`, `noBacnet`, `noFins`, `noFox`, `noDnp3`, `noIec61850`, `noModbusTcp`, `noNetbios`,
 `noSmb`, `noRpc`, `noHttp`, `noAds`, `noOpcua`, `noSnmp`, `noLldp`, and `noCdp` disable them
 individually. SNMP inventory and LLDP/CDP neighbor evidence share credentials but have independent
 switches. The GUI exposes matching toggles. Managed CDP disablement requires a scanner version that
 supports `noCdp`; management omits the default `noCdp: false` for older scanners. Managed IO-Link
 disablement requires scanner version 0.18.0 or newer; management omits the default `noIoLink: false`.
+Managed Modbus TCP disablement requires scanner version 0.20.0 or newer; management omits the default
+`noModbusTcp: false`.
 `--disable-pn-epm` and `disablePnEpm` independently disable PROFINET PNIO EPM/record reads while
 leaving DCP enabled; the GUI exposes a matching toggle.
 

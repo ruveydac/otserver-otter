@@ -19,6 +19,7 @@
   "noIec61850",
   "noIoLink",
   "noLldp",
+  "noModbusTcp",
   "noNetbios",
   "noOpcua",
   "noProfinet",

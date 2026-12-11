@@ -108,6 +108,7 @@
             "https",
             "iec61850",
             "lldp",
+            "modbus-tcp",
             "netbios",
             "niagara-fox",
             "omron-fins",
